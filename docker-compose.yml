@@ -1,0 +1,79 @@
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    # Remova o bloco 'deploy' abaixo se for rodar apenas na CPU (sem GPU NVIDIA)
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  ollama-init:
+    image: ollama/ollama:latest
+    container_name: ollama-init
+    depends_on:
+      - ollama
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5:7b}
+    entrypoint: ["/bin/sh", "-c", "until ollama list >/dev/null 2>&1; do sleep 2; done; ollama pull $${OLLAMA_MODEL}"]
+    restart: "no"
+
+  kokoro-tts:
+    image: ghcr.io/remsky/kokoro-fastapi-cpu:latest
+    container_name: kokoro-tts
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8880:8880"
+
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: n8n
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5678:5678"
+    environment:
+      - N8N_HOST=localhost
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=http
+      - WEBHOOK_URL=http://n8n:5678/
+      - GENERIC_TIMEZONE=America/Sao_Paulo
+      - N8N_SECURE_COOKIE=false
+      # n8n 2.x só lê ~/.n8n-files por padrão; o vídeo pronto fica em /shared
+      - N8N_RESTRICT_FILE_ACCESS_TO=/shared
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./shared:/shared
+
+  video-worker:
+    build: ./worker
+    container_name: video-worker
+    restart: unless-stopped
+    depends_on:
+      - kokoro-tts
+      - n8n
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_ALLOWED_USER_IDS=${TELEGRAM_ALLOWED_USER_IDS:-}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5:7b}
+      - N8N_INBOUND_WEBHOOK=http://n8n:5678/webhook/telegram-in
+      - TTS_BASE_URL=http://kokoro-tts:8880/v1
+      - SHARED_DIR=/shared
+    volumes:
+      - ./shared:/shared
+      - whisper_cache:/root/.cache/huggingface
+
+volumes:
+  ollama_data:
+  n8n_data:
+  whisper_cache:

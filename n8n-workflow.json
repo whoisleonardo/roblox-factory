@@ -1,0 +1,266 @@
+{
+  "name": "Roblox TikTok Factory",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "telegram-in",
+        "options": {}
+      },
+      "id": "webhook-in",
+      "webhookId": "roblox-telegram-in",
+      "name": "Webhook Telegram In",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        200,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://ollama:11434/api/chat",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $json.body.model || 'qwen2.5:7b', stream: false, format: { type: 'object', required: ['music','scenes'], properties: { music: { type: 'string' }, scenes: { type: 'array', minItems: 8, maxItems: 12, items: { type: 'object', required: ['narration','tag'], properties: { narration: { type: 'string' }, tag: { type: 'string', enum: ['escola','igreja','danca','briga'] } } } } } }, messages: [ { role: 'system', content: \"You write absurd viral Roblox TikTok stories in English starting with 'In this town...'. Return ONLY valid JSON with schema: {\\\"music\\\": \\\"snowfall\\\", \\\"scenes\\\": [{\\\"narration\\\": \\\"short punchy sentence\\\", \\\"tag\\\": \\\"escola\\\" | \\\"igreja\\\" | \\\"danca\\\" | \\\"briga\\\"}]}. Create 8 to 12 short scenes, total around 130 words, ending on a dramatic cliffhanger 'Follow to find out'.\" }, { role: 'user', content: $json.body.text } ] }) }}",
+        "options": {
+          "timeout": 600000
+        }
+      },
+      "id": "ollama-call",
+      "name": "Ollama Roteiro",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        200
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $input.first().json.message.content;\nconst cleaned = raw.replace(/```json|```/g, '').trim();\nconst script = JSON.parse(cleaned);\nconst chatId = $('Webhook Telegram In').first().json.body.chat_id;\nconst scenes = (script.scenes || []).filter(s => s && typeof s.narration === 'string' && s.narration.trim());\nif (!scenes.length) throw new Error('O modelo não devolveu nenhuma cena.');\n\nreturn [{\n  json: {\n    chat_id: chatId,\n    music: script.music || 'snowfall',\n    scenes,\n    callback_url: 'http://n8n:5678/webhook/video-ready'\n  }\n}];"
+      },
+      "id": "parse-json",
+      "name": "Parse Roteiro",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        200
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://video-worker:8000/render",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "trigger-worker",
+      "name": "Disparar Worker",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        920,
+        200
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "video-ready",
+        "options": {}
+      },
+      "id": "webhook-ready",
+      "webhookId": "roblox-video-ready",
+      "name": "Webhook Video Ready",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        200,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "fileSelector": "={{ $json.body.file_path }}",
+        "options": {}
+      },
+      "id": "read-mp4",
+      "name": "Ler MP4",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        440,
+        480
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "sendVideo",
+        "chatId": "={{ $('Webhook Video Ready').item.json.body.chat_id }}",
+        "binaryData": true,
+        "additionalFields": {
+          "caption": "Pronto pra subir."
+        }
+      },
+      "id": "telegram-send",
+      "name": "Enviar no Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        680,
+        480
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://video-worker:8000/notify",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $('Webhook Telegram In').first().json.body.chat_id, text: 'Falha ao criar o roteiro: ' + (typeof $json.error === 'string' ? $json.error : ($json.error?.message || 'erro desconhecido')) }) }}",
+        "options": {}
+      },
+      "id": "avisar-erro-roteiro",
+      "name": "Avisar Erro Roteiro",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        920,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://video-worker:8000/notify",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $('Webhook Video Ready').first().json.body.chat_id, text: 'O vídeo ficou pronto, mas o envio falhou: ' + (typeof $json.error === 'string' ? $json.error : ($json.error?.message || 'erro desconhecido')) + '. Pegue em shared/output/' + $('Webhook Video Ready').first().json.body.file_path.split('/').pop() }) }}",
+        "options": {}
+      },
+      "id": "avisar-erro-envio",
+      "name": "Avisar Erro Envio",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        920,
+        480
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook Telegram In": {
+      "main": [
+        [
+          {
+            "node": "Ollama Roteiro",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ollama Roteiro": {
+      "main": [
+        [
+          {
+            "node": "Parse Roteiro",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Avisar Erro Roteiro",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Roteiro": {
+      "main": [
+        [
+          {
+            "node": "Disparar Worker",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Avisar Erro Roteiro",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Video Ready": {
+      "main": [
+        [
+          {
+            "node": "Ler MP4",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ler MP4": {
+      "main": [
+        [
+          {
+            "node": "Enviar no Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Avisar Erro Envio",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Disparar Worker": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Avisar Erro Roteiro",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enviar no Telegram": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Avisar Erro Envio",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

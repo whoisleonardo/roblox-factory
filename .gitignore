@@ -1,0 +1,14 @@
+# Token do bot: nunca commitar (use o .env.example como modelo)
+.env
+
+# Mídia e arquivos gerados
+shared/assets/clips/**
+!shared/assets/clips/*/
+!shared/assets/clips/*/.gitkeep
+shared/assets/music/*
+!shared/assets/music/.gitkeep
+shared/output/*
+!shared/output/.gitkeep
+shared/bot_owner.txt
+
+__pycache__/
