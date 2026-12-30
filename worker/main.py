@@ -190,10 +190,10 @@ def list_clips(folder: Path) -> list[Path]:
 
 
 def pick_clip(tag: Optional[str], used: dict[Path, int]) -> Path:
-    """Sorteia um clipe da tag, preferindo os menos usados neste vídeo."""
+    """Sorteia um clipe da tag ou solto em clips/ (serve para qualquer cena), preferindo os menos usados."""
     folders = {d.name.lower(): d for d in CLIPS_DIR.iterdir() if d.is_dir()}
     tag_dir = folders.get((tag or "").lower().strip())
-    candidates = list_clips(tag_dir) if tag_dir else []
+    candidates = [p for p in list_clips(CLIPS_DIR) if p.parent == CLIPS_DIR or tag_dir in p.parents]
     if not candidates:
         candidates = list_clips(CLIPS_DIR)
     if not candidates:

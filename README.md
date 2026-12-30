@@ -14,8 +14,10 @@ Pipeline em Docker: **Telegram -> n8n -> Ollama (Qwen 2.5 7B) -> Kokoro TTS -> F
 1. **Bot:** crie um bot no `@BotFather` e cole o token no `.env` (arquivo oculto na raiz da pasta). Se você clonou o repositório, crie o arquivo antes com `cp .env.example .env`.
 
 2. **Clipes e música:**
-   - Vídeos de Roblox em `shared/assets/clips/` (`escola`, `igreja`, `danca`, `briga`). Aceita `.mp4`, `.mov`, `.mkv` e `.webm`.
-   - Uma música em `shared/assets/music/snowfall.mp3`.
+   - Vídeos de Roblox em `shared/assets/clips/`. Aceita `.mp4`, `.mov`, `.mkv` e `.webm`.
+     - Com tema: na subpasta certa (`escola`, `igreja`, `danca`, `briga`).
+     - Sem tema: soltos em `clips/`. Entram no sorteio de qualquer cena.
+   - A música já vem pronta: `trilha-original.mp3`, instrumental original gerada por código. Para usar outra, coloque o `.mp3` em `shared/assets/music/`; se houver mais de uma, o worker sorteia (um arquivo chamado `snowfall.mp3` tem prioridade).
 
 3. **Subir os containers:**
    ```bash
