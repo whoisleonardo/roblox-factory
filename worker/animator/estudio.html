@@ -14,7 +14,7 @@ main{max-width:400px}h1{font-size:26px;margin:0 0 4px}p{margin:8px 0;color:#b6ba
 <script type="module">
 import '/estudio/arquivos/engine.js';
 const $ = id => document.getElementById(id), LOTE = 12;
-let alta = true, w0 = 0;
+let alta = true, w0 = 0, parado = 0;
 function preparar(w, h) { if (w0 === w) return; setup(w, h, alta); w0 = w; }
 setup(270, 480, false);
 const gpu = gpuName(); $('gpu').textContent = gpu.replace(/^ANGLE \(([^,]+), ([^,(]+).*$/, '$2');
@@ -38,8 +38,9 @@ async function desenhar(job) {
 for (;;) {
   try {
     const r = await fetch('/estudio/api/proxima?gpu=' + encodeURIComponent(gpu));
-    if (r.status === 200) { const job = await r.json(); $('estado').textContent = `Desenhando a cena ${job.cena} de ${job.total}`; await desenhar(job); $('estado').textContent = 'Esperando a próxima cena'; $('barra').style.width = 0; $('detalhe').textContent = ''; }
-    else if (r.status !== 204) await new Promise(k => setTimeout(k, 3000));
+    if (r.status === 200) { parado = 0; const job = await r.json(); $('estado').textContent = `Desenhando a cena ${job.cena} de ${job.total}`; await desenhar(job); $('estado').textContent = 'Esperando a próxima cena'; $('barra').style.width = 0; $('detalhe').textContent = ''; }
+    else if (r.status === 204) { if (++parado === 2 && w0) { setup(270, 480, false); w0 = 0; } } // parado há 30 s: devolve a memória da placa para o modelo que escreve o roteiro
+    else await new Promise(k => setTimeout(k, 3000));
   } catch (e) { console.error(e); $('estado').textContent = 'Sem contato com o projeto. Tentando de novo...'; await new Promise(k => setTimeout(k, 3000)); }
 }
 </script></html>

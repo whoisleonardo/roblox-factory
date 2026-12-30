@@ -10,5 +10,6 @@ shared/assets/music/*
 shared/output/*
 !shared/output/.gitkeep
 shared/bot_owner.txt
+shared/cache/
 
 __pycache__/

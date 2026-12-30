@@ -579,13 +579,27 @@ def deliver(req: RenderRequest, output_file: Path, seconds: float, tag: str, fol
         notify(req.chat_id, f"O vídeo ficou pronto, mas o n8n não respondeu. Pegue em shared/output/{output_file.name}")
 
 
+def script_log(chat_id: int):
+    """Registra cada etapa do roteiro e, se demorar, conta no Telegram em que pé está."""
+    said = time.monotonic()
+
+    def log(message: str):
+        nonlocal said
+        print(f"[roteiro] {message}", flush=True)
+        if re.match(r"(Parte|Cenas dirigidas)", message) and time.monotonic() - said > 420:
+            said = time.monotonic()
+            notify(chat_id, f"Ainda no roteiro. {message}.")
+    return log
+
+
 def make_video(req: RenderRequest):
     job_id = uuid.uuid4().hex[:10]
     tmp_dir = Path(tempfile.mkdtemp(prefix=f"roblox_{job_id}_"))
     where = ""
     try:
         model = req.model or OLLAMA_MODEL
-        script = write_script(req.text, model, OLLAMA_URL, req.lang, log=lambda m: print(f"[roteiro] {m}"))
+        script = write_script(req.text, model, OLLAMA_URL, req.lang, cache=SHARED_DIR / "cache",
+                              log=script_log(req.chat_id), warn=lambda m: notify(req.chat_id, m))
         videos = plan_videos(script, req.lang, tmp_dir)
         send_script(req.chat_id, script, videos, model)
         for k, video in enumerate(videos, 1):
@@ -596,6 +610,8 @@ def make_video(req: RenderRequest):
             output_file = produce_video(req.chat_id, video, req.lang, name, job_id, label(req.lang, k, len(videos)) if many else "", folder)
             deliver(req, output_file, video["seconds"], f"parte {k} de {len(videos)}" if many else "", folder)
             shutil.rmtree(folder, ignore_errors=True)
+        if script["progress"]:                       # mesmo texto de novo = história escrita do zero
+            script["progress"].unlink(missing_ok=True)
     except Exception as e:
         print(f"[worker] Erro no job {job_id}{where}: {e}")
         notify(req.chat_id, f"Erro ao fazer o vídeo{where}: {e}")

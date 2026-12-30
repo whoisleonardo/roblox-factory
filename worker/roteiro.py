@@ -1,14 +1,13 @@
 """Conta a história em texto corrido, revisa e só então divide em cenas."""
-import json
 import math
 import os
 import re
 from difflib import SequenceMatcher
+from pathlib import Path
 from typing import Callable
 
-import httpx
-
 from aparencia import plain, read_look, split_text
+from modelo import BadAnswer, Model
 
 PLACES = ["castle", "hall", "library", "classroom", "arena", "forest", "mountain", "town", "room", "battlefield", "cave", "camp", "bridge", "dungeon", "ruins", "beach", "sky"]
 TIMES = ["day", "sunset", "night", "storm"]
@@ -72,47 +71,6 @@ def direction_schema(names: list[str], n: int) -> dict:
 
 
 FIX_SCHEMA = _obj({"fixes": {"type": "array", "maxItems": 5, "items": _obj({"wrong": {"type": "string"}, "right": {"type": "string"}})}})
-
-
-def pull(url: str, model: str, log):
-    log(f"Baixando o modelo {model}, só na primeira vez...")
-    resp = httpx.post(f"{url}/api/pull", json={"model": model, "stream": False}, timeout=3600)
-    if resp.is_error:
-        raise RuntimeError(f"Não consegui baixar o modelo {model}. Confira o OLLAMA_MODEL no .env. ({resp.text[:150]})")
-
-
-def unload(url: str, model: str):
-    """Tira o modelo da placa de vídeo para sobrar memória para a animação."""
-    try:
-        httpx.post(f"{url}/api/generate", json={"model": model, "keep_alive": 0}, timeout=20)
-    except httpx.HTTPError:
-        pass
-
-
-def ask(url: str, model: str, system: str, user: str, schema: dict | None, temperature: float, log=print) -> dict | str:
-    body = {
-        "model": model, "stream": False, "think": False,
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        "options": {"num_ctx": 8192, "temperature": temperature, "repeat_penalty": 1.08},
-    }
-    if schema:
-        body["format"] = schema
-    resp = httpx.post(f"{url}/api/chat", json=body, timeout=1200)
-    if resp.status_code == 404:
-        pull(url, model, log)
-        resp = httpx.post(f"{url}/api/chat", json=body, timeout=1200)
-    if resp.status_code == 400 and "think" in resp.text:
-        body.pop("think")
-        resp = httpx.post(f"{url}/api/chat", json=body, timeout=1200)
-    if resp.is_error:
-        raise RuntimeError(f"Ollama respondeu {resp.status_code}: {resp.text[:200]}")
-    content = re.sub(r"<think>.*?</think>", "", resp.json()["message"]["content"], flags=re.S)
-    if not schema:
-        return content.strip()
-    try:
-        return json.loads(content)
-    except json.JSONDecodeError:
-        raise ValueError("o modelo devolveu uma resposta incompleta")
 
 
 def stems(text: str) -> set[str]:
@@ -211,12 +169,18 @@ def make_cast(ask_, story: str, looks: dict[str, str]) -> list[dict]:
         "Follow every physical detail given. When nothing is said, choose looks that fit the role and make each character easy to tell apart "
         "(different hair and outfit colors), with no accessories. For dragons and animals, outfit is the body color. Most important characters first.")
     words = story.split()
-    parts = [" ".join(words[i:i + 2200]) for i in range(0, len(words), 2200)]
+    parts = [" ".join(words[i:i + 1800]) for i in range(0, len(words), 1800)]
     given = "\n".join(f"{n}: {d}" for n, d in looks.items())
     found: list[dict] = []
     for part in parts:
         text = (f"Character descriptions:\n{given[:6000]}\n\n" if given else "") + f"Story:\n{part}"
-        for c in ask_(system, text, CAST_SCHEMA, .2).get("cast", []):
+        try:
+            got = ask_(system, text, CAST_SCHEMA, .2, 2600).get("cast", [])
+        except BadAnswer:
+            if not looks and not found:
+                raise
+            continue                     # dá para seguir com quem o usuário descreveu
+        for c in got:
             c["name"] = re.sub(r"\s+", " ", str(c.get("name", ""))).strip(" .:*")
             if not c["name"] or not mentions(name_keys([c["name"]])[c["name"]], story + "\n" + given):
                 continue
@@ -350,7 +314,12 @@ def polish(ask_, system: str, user: str, want: int, keys: dict, lang: str, temp:
         extra = ""
         if attempt:
             extra = f"\n\nYour previous version:\n{last}\n\nRewrite it completely, keeping the facts. Problems to fix:\n- " + "\n- ".join(notes)
-        last = tidy(ask_(system, user + extra, None, temp))
+        try:
+            last = tidy(ask_(system, user + extra, None, temp, min(3000, max(700, want * 4))))
+        except BadAnswer:
+            if best:
+                break
+            raise
         score, notes = critique(last, keys, lang)
         size = len(last.split())
         if size < want * .7:
@@ -369,12 +338,15 @@ def polish(ask_, system: str, user: str, want: int, keys: dict, lang: str, temp:
 
 def check_facts(ask_, passage: str, text: str, who: str) -> str:
     """Compara a narração com o original e corrige o que o modelo inventou."""
-    data = ask_(
-        "You are a strict fact checker. Compare the NARRATION with the SOURCE. List only sentences of the narration that CONTRADICT the source: "
-        "wrong family relation, wrong person doing something, wrong outcome. Ignore style, added feelings and omitted details. "
-        "'wrong' is the exact sentence copied from the narration; 'right' is the same sentence corrected, in the same language and style. "
-        "If nothing contradicts, return an empty list.",
-        f"Who is who:\n{who}\n\nSOURCE:\n{passage}\n\nNARRATION:\n{text}", FIX_SCHEMA, 0)
+    try:
+        data = ask_(
+            "You are a strict fact checker. Compare the NARRATION with the SOURCE. List only sentences of the narration that CONTRADICT the source: "
+            "wrong family relation, wrong person doing something, wrong outcome. Ignore style, added feelings and omitted details. "
+            "'wrong' is the exact sentence copied from the narration; 'right' is the same sentence corrected, in the same language and style. "
+            "If nothing contradicts, return an empty list.",
+            f"Who is who:\n{who}\n\nSOURCE:\n{passage}\n\nNARRATION:\n{text}", FIX_SCHEMA, 0, 1000)
+    except BadAnswer:
+        return text                      # a conferência é um extra, não vale perder a história
     for f in data.get("fixes", []):
         wrong, right = str(f.get("wrong", "")).strip(), str(f.get("right", "")).strip()
         if wrong and right and wrong in text and .4 < len(right.split()) / len(wrong.split()) < 1.8:
@@ -481,7 +453,10 @@ def direct(ask_, lines: list[str], cast: list[dict], keys: dict, log) -> list[di
             p = shots[-1]
             user += "Previous lines: " + " ".join(lines[max(0, i - 4):i]) + f"\nLast shot: {p['place']}, {p['time']}, with {', '.join(a['name'] for a in p['actors'])}.\n"
         user += "\nLines:\n" + "\n".join(f"{k + 1}. {ln}" for k, ln in enumerate(batch))
-        got = ask_(system, user, direction_schema(names, len(batch)), .3).get("shots", [])
+        try:
+            got = ask_(system, user, direction_schema(names, len(batch)), .3, 1500).get("shots", [])
+        except BadAnswer:
+            got = []                     # sem direção, a cena herda o lugar e mostra quem a frase cita
         for k, line in enumerate(batch):
             d = dict(got[k]) if k < len(got) and isinstance(got[k], dict) else {}
             prev = shots[-1] if shots else None
@@ -516,18 +491,11 @@ def direct(ask_, lines: list[str], cast: list[dict], keys: dict, log) -> list[di
     return shots
 
 
-def write_script(text: str, model: str, url: str, lang: str = "en", log: Callable[[str], None] = print) -> dict:
+def write_script(text: str, model: str, url: str, lang: str = "en", log: Callable[[str], None] = print,
+                 warn: Callable[[str], None] = lambda m: None, cache: Path | None = None) -> dict:
     lang = lang if lang in LANGS else "en"
-
-    def ask_(system, user, schema, temp):
-        error = None
-        for attempt in range(3):
-            try:
-                return ask(url, model, system, user, schema, temp + attempt * .15, log)
-            except (ValueError, httpx.TransportError) as e:   # JSON cortado ou conexão caiu
-                log(f"Tentando de novo: {e}")
-                error = e
-        raise RuntimeError(f"O modelo falhou 3 vezes: {error}")
+    ai = Model(url, model, cache, f"{lang}|{MAX_PARTS}|{text}", log, warn)
+    ask_ = ai.ask
 
     story, looks = split_text(text)
     if looks:
@@ -567,6 +535,6 @@ def write_script(text: str, model: str, url: str, lang: str = "en", log: Callabl
     shots.append(last)
     for s, i in zip(shots, owner):
         s["unit"] = i
-    unload(url, model)
+    ai.finish()
     used = {a["name"] for s in shots for a in s["actors"]}
-    return {"cast": [c for c in cast if c["name"] in used], "units": units, "shots": shots, "sections": sections, "grown": grown, "condensed": dense}
+    return {"cast": [c for c in cast if c["name"] in used], "units": units, "shots": shots, "sections": sections, "grown": grown, "condensed": dense, "progress": ai.file}

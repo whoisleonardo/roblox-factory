@@ -148,6 +148,8 @@ O bot avisa no Telegram quando um passo falha. Para ver detalhes:
 | Problema | Onde olhar |
 |---|---|
 | Bot não responde, ou erro no roteiro, na voz, na animação ou na legenda | `docker logs -f video-worker` |
+| O modelo travou ou parou de responder | `docker restart ollama` e mande o mesmo texto de novo. O roteiro continua de onde parou (vale por 3 dias) |
+| Roteiro muito lento | O modelo não coube na placa. Feche jogos, ou use `OLLAMA_MODEL=gemma4:e4b-it-qat` no `.env` |
 | Erro no envio | Aba **Executions** no n8n |
 | Conferir se o Ollama usa a GPU (durante a criação do roteiro) | `docker exec ollama ollama ps` |
 
