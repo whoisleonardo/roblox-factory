@@ -23,7 +23,7 @@
         "url": "http://video-worker:8000/render",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ chat_id: $json.body.chat_id, text: $json.body.text, model: $json.body.model || '', callback_url: 'http://n8n:5678/webhook/video-ready' }) }}",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $json.body.chat_id, text: $json.body.text, lang: $json.body.lang || '', model: $json.body.model || '', callback_url: 'http://n8n:5678/webhook/video-ready' }) }}",
         "options": {}
       },
       "id": "create-video",

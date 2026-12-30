@@ -1,6 +1,7 @@
 import asyncio
 import os
 import random
+import re
 import shutil
 import subprocess
 import tempfile
@@ -11,7 +12,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
-from fastapi import BackgroundTasks, FastAPI
+from fastapi import BackgroundTasks, FastAPI, HTTPException
 from faster_whisper import WhisperModel
 from pydantic import BaseModel
 from pydub import AudioSegment
@@ -35,8 +36,13 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 TOKEN_PLACEHOLDER = "COLE_SEU_TOKEN_DO_BOTFATHER_AQUI"
 OLLAMA_URL = os.getenv("OLLAMA_URL") or "http://ollama:11434"
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL") or "qwen2.5:7b"
-VIDEO_LANG = (os.getenv("VIDEO_LANG") or "en").lower()
-VOICE = os.getenv("TTS_VOICE") or {"pt": "pf_dora"}.get(VIDEO_LANG, "af_heart")
+VOICES = {
+    "pt": os.getenv("TTS_VOICE_PT") or "pf_dora",
+    "en": os.getenv("TTS_VOICE_EN") or "af_heart",
+}
+LANG_LABEL = {"pt": "Português", "en": "English"}
+LANG_LINE = re.compile(
+    r"^\s*(?:(?:idioma|l[ií]ngua|language)\s*:\s*)?(?:(pt(?:[-_ ]?br)?|portugu[eê]s|portuguese)|(en(?:[-_ ]?us)?|ingl[eê]s|english))\s*[.!]?\s*$", re.I)
 FONTS_DIR = Path(__file__).parent / "fonts"
 ALLOWED_USER_IDS = {
     int(x) for x in os.getenv("TELEGRAM_ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x
@@ -46,7 +52,8 @@ FPS = 30
 HELP_TEXT = (
     "Bot pronto! Mande a história em mensagem ou em arquivo .pdf, .md ou .txt. "
     "O vídeo segue o seu texto e dura de 1 a 5 minutos, conforme a história. "
-    "Se mandar só uma ideia curta, eu invento o resto.\n\n"
+    "Se mandar só uma ideia curta, eu invento o resto. "
+    "Depois de receber, eu pergunto se o vídeo é em português ou inglês.\n\n"
     "Para escolher o visual dos personagens, comece assim:\n\n"
     "Personagens:\n"
     "- Nina: mulher de cabelo castanho com pontas prateadas, olhos verdes, jaqueta preta\n"
@@ -56,6 +63,8 @@ HELP_TEXT = (
 )
 TELEGRAM_LIMIT = 46_000_000     # bots enviam até 50 MB; a folga evita recusa
 PAUSE_MS = 140
+MAX_PENDING = 20
+pending: dict[str, dict] = {}   # histórias esperando a escolha do idioma
 render_lock = threading.Lock()  # um vídeo por vez; os outros esperam na fila
 
 whisper_model = WhisperModel("base", device="cpu", compute_type="int8")
@@ -120,6 +129,63 @@ async def download_document(client: httpx.AsyncClient, doc: dict) -> str:
     return await asyncio.to_thread(read_document, name, resp.content)
 
 
+async def telegram_call(client: httpx.AsyncClient, method: str, payload: dict):
+    try:
+        await client.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/{method}", json=payload, timeout=15)
+    except Exception as e:
+        print(f"[poller] {method} falhou: {type(e).__name__}")
+
+
+def split_language(text: str) -> tuple[str | None, str]:
+    """Lê o idioma se a primeira linha for só ele ("pt", "inglês", "Idioma: português")."""
+    first, _, rest = text.partition("\n")
+    m = LANG_LINE.match(first)
+    return ("pt" if m.group(1) else "en", rest.strip()) if m else (None, text)
+
+
+def language_buttons(key: str) -> dict:
+    return {"inline_keyboard": [[{"text": label, "callback_data": f"lang:{lang}:{key}"} for lang, label in LANG_LABEL.items()]]}
+
+
+async def start_video(client: httpx.AsyncClient, chat_id: int, text: str, lang: str) -> tuple[bool, str]:
+    """Entrega a história ao n8n. Devolve (deu certo, mensagem para o usuário)."""
+    try:
+        resp = await client.post(
+            N8N_INBOUND_WEBHOOK,
+            json={"chat_id": chat_id, "text": text, "lang": lang, "model": OLLAMA_MODEL},
+            timeout=10,
+        )
+    except Exception as e:
+        return False, f"Não consegui falar com o n8n ({type(e).__name__}). Ele está rodando?"
+    if resp.status_code == 404:
+        return False, "O workflow não está publicado no n8n. Abra o n8n e clique em Publish."
+    if resp.is_error:
+        return False, f"O n8n respondeu com erro {resp.status_code}. Veja: docker logs n8n"
+    return True, f"Vídeo em {'português' if lang == 'pt' else 'inglês'}. Escrevendo o roteiro..."
+
+
+async def handle_language_choice(client: httpx.AsyncClient, query: dict):
+    """O usuário tocou em um dos botões de idioma."""
+    await telegram_call(client, "answerCallbackQuery", {"callback_query_id": query["id"]})
+    message = query.get("message") or {}
+    chat_id, message_id = message.get("chat", {}).get("id"), message.get("message_id")
+    parts = (query.get("data") or "").split(":")
+    if query.get("from", {}).get("id") not in allowed_users() or not chat_id or len(parts) != 3 or parts[1] not in LANG_LABEL:
+        return
+    edit = {"chat_id": chat_id, "message_id": message_id}
+    story = pending.pop(parts[2], None)      # sai da lista já: toque duplo não gera dois vídeos
+    if not story:
+        await telegram_call(client, "editMessageText", {**edit, "text": "Esse pedido já foi usado ou expirou. Mande a história de novo."})
+        return
+    ok, reply = await start_video(client, chat_id, story["text"], parts[1])
+    if ok:
+        await telegram_call(client, "editMessageText", {**edit, "text": reply})
+    else:                                    # guarda a história para tentar de novo pelo mesmo botão
+        pending[parts[2]] = story
+        await telegram_call(client, "editMessageText", {
+            **edit, "text": f"{reply}\n\nDepois de resolver, toque no idioma para tentar de novo.", "reply_markup": language_buttons(parts[2])})
+
+
 async def handle_message(client: httpx.AsyncClient, msg: dict):
     text = (msg.get("text") or "").strip()
     doc = msg.get("document")
@@ -149,32 +215,32 @@ async def handle_message(client: httpx.AsyncClient, msg: dict):
 
     if doc:
         try:
-            text = await download_document(client, doc)
+            story = await download_document(client, doc)
         except DocumentError as e:
             await asyncio.to_thread(notify, chat_id, str(e))
             return
-        caption = (msg.get("caption") or "").strip()
-        if caption and split_text(caption)[1]:   # legenda do arquivo com a aparência dos personagens
-            text = f"{caption}\nHistória:\n{text}"
-    print(f"[poller] História recebida de {chat_id}: {len(text.split())} palavras")
-    try:
-        resp = await client.post(
-            N8N_INBOUND_WEBHOOK,
-            json={"chat_id": chat_id, "text": text, "model": OLLAMA_MODEL},
-            timeout=10,
-        )
-    except Exception as e:
-        await asyncio.to_thread(
-            notify, chat_id, f"Não consegui falar com o n8n ({type(e).__name__}). Ele está rodando?"
-        )
-        return
-    if resp.status_code == 404:
-        reply = "O workflow não está publicado no n8n. Abra o n8n e clique em Publish."
-    elif resp.is_error:
-        reply = f"O n8n respondeu com erro {resp.status_code}. Veja: docker logs n8n"
+        lang, caption = split_language((msg.get("caption") or "").strip())
+        if not lang:
+            lang, story = split_language(story)
+        # legenda do arquivo pode trazer a aparência dos personagens
+        text = f"{caption}\nHistória:\n{story}" if caption and split_text(caption)[1] else story
     else:
-        reply = f"Recebido, {len(text.split())} palavras. Escrevendo o roteiro..."
-    await asyncio.to_thread(notify, chat_id, reply)
+        lang, text = split_language(text)
+    words = len(text.split())
+    if not words:
+        await asyncio.to_thread(notify, chat_id, "Recebi só o idioma. Mande a história junto, na linha de baixo.")
+        return
+    print(f"[poller] História recebida de {chat_id}: {words} palavras, idioma {lang or 'a escolher'}")
+    if lang:
+        _, reply = await start_video(client, chat_id, text, lang)
+        await asyncio.to_thread(notify, chat_id, reply)
+        return
+    key = uuid.uuid4().hex[:12]
+    pending[key] = {"text": text}
+    while len(pending) > MAX_PENDING:
+        pending.pop(next(iter(pending)))
+    await telegram_call(client, "sendMessage", {
+        "chat_id": chat_id, "text": f"Recebi a história ({words} palavras). Em qual idioma faço o vídeo?", "reply_markup": language_buttons(key)})
 
 
 async def telegram_poller():
@@ -211,7 +277,10 @@ async def telegram_poller():
             for update in data.get("result", []):
                 offset = update["update_id"] + 1
                 try:
-                    await handle_message(client, update.get("message", {}))
+                    if "callback_query" in update:
+                        await handle_language_choice(client, update["callback_query"])
+                    else:
+                        await handle_message(client, update.get("message", {}))
                 except Exception as e:
                     print(f"[poller] Erro ao tratar mensagem: {type(e).__name__}: {e}")
 
@@ -229,6 +298,7 @@ app = FastAPI(lifespan=lifespan)
 class RenderRequest(BaseModel):
     chat_id: int
     text: str
+    lang: str = ""
     model: str = ""
     callback_url: str
 
@@ -252,10 +322,10 @@ def pick_music() -> Path | None:
     return random.choice(all_music) if all_music else None
 
 
-def listen(audio_path: Path) -> list[tuple[float, float, str]]:
+def listen(audio_path: Path, lang: str) -> list[tuple[float, float, str]]:
     """Tempo de cada palavra ouvida pelo Whisper. Se falhar, a legenda usa o tempo estimado."""
     try:
-        segments, _ = whisper_model.transcribe(str(audio_path), word_timestamps=True, language=VIDEO_LANG)
+        segments, _ = whisper_model.transcribe(str(audio_path), word_timestamps=True, language=lang)
         return [(w.start, w.end, w.word) for seg in segments for w in seg.words or []]
     except Exception as e:
         print(f"[worker] Whisper falhou, usando tempo estimado: {e}")
@@ -269,10 +339,10 @@ def run_ffmpeg(cmd: list[str]):
         raise RuntimeError(f"FFmpeg falhou: {tail}")
 
 
-def speak(client: httpx.Client, text: str, path: Path) -> AudioSegment:
+def speak(client: httpx.Client, text: str, lang: str, path: Path) -> AudioSegment:
     resp = client.post(
         f"{TTS_BASE_URL}/audio/speech",
-        json={"model": "kokoro", "input": text, "voice": VOICE, "response_format": "mp3", "speed": 1.12},
+        json={"model": "kokoro", "input": text, "voice": VOICES[lang], "response_format": "mp3", "speed": 1.12},
     )
     resp.raise_for_status()
     path.write_bytes(resp.content)
@@ -355,12 +425,12 @@ def make_video(req: RenderRequest):
     try:
         # 1. Roteiro: o texto vira cenas, trecho por trecho
         script = write_script(
-            req.text, req.model or OLLAMA_MODEL, OLLAMA_URL, VIDEO_LANG, log=lambda m: print(f"[roteiro] {m}"))
+            req.text, req.model or OLLAMA_MODEL, OLLAMA_URL, req.lang, log=lambda m: print(f"[roteiro] {m}"))
         shots = script["shots"]
 
         # 2. Narração: define a duração de cada cena, em quadros acumulados para não desalinhar
         with httpx.Client(timeout=120) as client:
-            segs = [speak(client, s["narration"], tmp_dir / f"fala_{i}.mp3") for i, s in enumerate(shots)]
+            segs = [speak(client, s["narration"], req.lang, tmp_dir / f"fala_{i}.mp3") for i, s in enumerate(shots)]
         segs, pause, keep = fit_duration(segs, tmp_dir)
         shots, segs = [shots[i] for i in keep], [segs[i] for i in keep]
         lines = [s["narration"] for s in shots]
@@ -381,7 +451,7 @@ def make_video(req: RenderRequest):
 
         # 3. Legenda com o texto do roteiro
         ass_path = tmp_dir / "subs.ass"
-        write_ass(time_words(lines, windows, listen(narration_path)), ass_path)
+        write_ass(time_words(lines, windows, listen(narration_path, req.lang)), ass_path)
 
         # 4. Animação 3D das cenas
         specs = [
@@ -462,6 +532,8 @@ def make_video(req: RenderRequest):
 
 @app.post("/render", status_code=202)
 def render_video(req: RenderRequest, background_tasks: BackgroundTasks):
+    if req.lang not in LANG_LABEL:   # workflow antigo não repassa o idioma
+        raise HTTPException(422, "O idioma não chegou. Importe de novo o n8n-workflow.json do projeto e clique em Publish.")
     background_tasks.add_task(process_video, req)
     return {"status": "accepted"}
 

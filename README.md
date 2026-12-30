@@ -45,6 +45,12 @@ A história pode ir em mensagem ou em arquivo **.pdf**, **.md** ou **.txt** (at�
 
 O limite é de 40 mil palavras por arquivo. PDF escaneado (foto da página) não funciona, porque não tem texto.
 
+### Idioma
+
+Ao receber a história, o bot pergunta com dois botões: **Português** ou **English**. A escolha vale para o roteiro, a voz e a legenda daquele vídeo, e o texto pode estar em qualquer um dos dois.
+
+Para pular a pergunta, escreva o idioma sozinho na primeira linha (`pt` ou `en`) ou na legenda do arquivo.
+
 ### Aparência dos personagens
 
 Coloque uma seção **Personagens** antes da história. Ela não é narrada, só define o visual:
@@ -79,8 +85,7 @@ A animação é a parte demorada, e o bot avisa quanto falta. O Telegram só ace
 
 | Opção | Para que serve |
 |---|---|
-| `VIDEO_LANG` | `en` ou `pt`: idioma do roteiro, da voz e da legenda |
-| `TTS_VOICE` | Outra voz do Kokoro |
+| `TTS_VOICE_PT` e `TTS_VOICE_EN` | Outras vozes do Kokoro para cada idioma |
 | `ANIM_WIDTH` | `540` rápido, `720` padrão, `1080` mais nítido e lento |
 | `ANIM_WORKERS` | Cenas animadas ao mesmo tempo |
 
