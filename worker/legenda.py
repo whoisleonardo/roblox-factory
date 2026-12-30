@@ -67,7 +67,7 @@ def write_ass(words, path: Path):
         groups.append(cur)
     out = [HEADER]
     for g in groups:
-        texts = [re.sub(r"[{}\\]", "", w[3]).strip('"“”').rstrip(".,;:").upper() for w in g]
+        texts = [re.sub(r"[{}\\]", "", w[3]).strip('"“”‘’.,;:').upper() for w in g]
         width = len(" ".join(texts))
         fs = rf"\fs{int(92 * MAX_CHARS / width)}" if width > MAX_CHARS else ""
         for k, w in enumerate(g):

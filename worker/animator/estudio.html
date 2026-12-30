@@ -1,0 +1,45 @@
+<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Estúdio - Roblox Factory</title>
+<style>
+*{box-sizing:border-box}body{margin:0;height:100vh;display:flex;gap:40px;align-items:center;justify-content:center;background:#12131c;color:#eceef6;font:16px/1.5 "Segoe UI",system-ui,sans-serif;padding:24px}
+#palco{height:min(88vh,860px);aspect-ratio:9/16;border-radius:14px;overflow:hidden;background:#1d1f2d;flex:none}#palco canvas{width:100%!important;height:100%!important;display:block}
+main{max-width:400px}h1{font-size:26px;margin:0 0 4px}p{margin:8px 0;color:#b6bacd}#estado{color:#fff;font-size:19px;margin-top:22px}
+.barra{height:10px;border-radius:5px;background:#262a3d;overflow:hidden;margin:12px 0}.barra i{display:block;height:100%;width:0;background:#ffd23f}
+#aviso{color:#ffb4a2}code{color:#ffd23f}
+</style>
+<div id="palco"></div>
+<main><h1>Estúdio</h1><p>Deixe esta aba aberta. Quando chegar uma história no Telegram, as cenas são desenhadas aqui com a sua placa de vídeo.</p>
+<p>Placa: <span id="gpu">verificando...</span></p><p id="aviso"></p>
+<p id="estado">Esperando uma história</p><div class="barra"><i id="barra"></i></div><p id="detalhe"></p></main>
+<script type="module">
+import '/estudio/arquivos/engine.js';
+const $ = id => document.getElementById(id), LOTE = 12;
+let alta = true, w0 = 0;
+function preparar(w, h) { if (w0 === w) return; setup(w, h, alta); w0 = w; }
+setup(270, 480, false);
+const gpu = gpuName(); $('gpu').textContent = gpu.replace(/^ANGLE \(([^,]+), ([^,(]+).*$/, '$2');
+if (/swiftshader|basic render|llvmpipe|software/i.test(gpu)) { alta = false; $('aviso').textContent = 'O navegador não está usando a placa de vídeo. Ligue "Usar aceleração gráfica quando disponível" nas configurações de sistema do Chrome e reabra esta aba.'; }
+else if (/intel|radeon\(tm\) graphics/i.test(gpu)) $('aviso').textContent = 'O navegador está usando o vídeo integrado. Em Configurações do Windows > Sistema > Tela > Elementos gráficos, defina o Chrome como "Alto desempenho" para usar a placa NVIDIA.';
+async function desenhar(job) {
+  preparar(job.width, job.height); loadShot(job.spec);
+  let envio = Promise.resolve(true), lote = [], inicio = 0; const t0 = performance.now();
+  for (let f = 0; f < job.frames; f++) {
+    lote.push(await renderBlob(f / job.fps));
+    if (lote.length === LOTE || f === job.frames - 1) {
+      if (!await envio) return false;                      // o servidor devolveu a cena para a fila
+      const corpo = new Blob(lote), n = lote.length, s = inicio; lote = []; inicio += n;
+      envio = fetch(`/estudio/api/quadros/${job.token}?start=${s}&count=${n}`, { method: 'POST', body: corpo, headers: { 'Content-Type': 'application/octet-stream' } }).then(r => r.ok, () => false);
+      $('barra').style.width = 100 * (f + 1) / job.frames + '%';
+      $('detalhe').textContent = `${((f + 1) / (performance.now() - t0) * 1000).toFixed(0)} quadros por segundo`;
+    }
+  }
+  return envio;
+}
+for (;;) {
+  try {
+    const r = await fetch('/estudio/api/proxima?gpu=' + encodeURIComponent(gpu));
+    if (r.status === 200) { const job = await r.json(); $('estado').textContent = `Desenhando a cena ${job.cena} de ${job.total}`; await desenhar(job); $('estado').textContent = 'Esperando a próxima cena'; $('barra').style.width = 0; $('detalhe').textContent = ''; }
+    else if (r.status !== 204) await new Promise(k => setTimeout(k, 3000));
+  } catch (e) { console.error(e); $('estado').textContent = 'Sem contato com o projeto. Tentando de novo...'; await new Promise(k => setTimeout(k, 3000)); }
+}
+</script></html>

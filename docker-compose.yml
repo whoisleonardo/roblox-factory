@@ -26,7 +26,7 @@ services:
       - ollama
     environment:
       - OLLAMA_HOST=http://ollama:11434
-      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5:7b}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-gemma4:12b-it-qat}
     entrypoint: ["/bin/sh", "-c", "until ollama list >/dev/null 2>&1; do sleep 2; done; ollama pull $${OLLAMA_MODEL}"]
     restart: "no"
 
@@ -68,13 +68,13 @@ services:
     environment:
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
       - TELEGRAM_ALLOWED_USER_IDS=${TELEGRAM_ALLOWED_USER_IDS:-}
-      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5:7b}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-gemma4:12b-it-qat}
       - N8N_INBOUND_WEBHOOK=http://n8n:5678/webhook/telegram-in
       - TTS_BASE_URL=http://kokoro-tts:8880/v1
       - OLLAMA_URL=http://ollama:11434
       - TTS_VOICE_PT=${TTS_VOICE_PT:-}
       - TTS_VOICE_EN=${TTS_VOICE_EN:-}
-      - ANIM_WIDTH=${ANIM_WIDTH:-720}
+      - ANIM_WIDTH=${ANIM_WIDTH:-1080}
       - ANIM_WORKERS=${ANIM_WORKERS:-}
       - SHARED_DIR=/shared
     volumes:

@@ -1,4 +1,4 @@
-"""Transforma o texto do usuário em roteiro de cenas, trecho por trecho, sem perder fatos nem nomes."""
+"""Conta a história em texto corrido, revisa e só então divide em cenas."""
 import json
 import math
 import re
@@ -9,12 +9,14 @@ import httpx
 
 from aparencia import plain, read_look, split_text
 
-PLACES = ["castle", "hall", "library", "classroom", "arena", "forest", "mountain", "town", "room", "battlefield", "cave", "camp", "sky"]
+PLACES = ["castle", "hall", "library", "classroom", "arena", "forest", "mountain", "town", "room", "battlefield", "cave", "camp", "bridge", "dungeon", "ruins", "beach", "sky"]
 TIMES = ["day", "sunset", "night", "storm"]
 ACTIONS = ["talk", "walk", "run", "fight", "point", "argue", "cheer", "cry", "shock", "fall", "kneel", "read", "magic", "sneak", "hug", "fly"]
 EMOTIONS = ["neutral", "happy", "sad", "angry", "scared", "shocked", "determined", "smirk", "suspicious"]
 CAMERAS = ["medium", "closeup", "wide", "low", "orbit", "push"]
 PROPS = ["none", "egg", "sword", "letter", "key", "potion", "flower", "phone", "map", "crystal", "ring", "box", "torch"]
+CROWDS = ["auto", "none", "students", "soldiers", "guards", "villagers", "nobles", "children", "monsters", "dragons", "animals"]
+MOODS = ["auto", "watch", "cheer", "panic", "fight", "march"]
 EFFECTS = ["none", "lightning", "fire", "sparkles", "rain", "snow", "smoke", "dark", "magic", "hearts"]
 COLORS = ["black", "white", "gray", "silver", "red", "blue", "navy", "green", "yellow", "orange", "purple", "pink", "brown", "gold", "teal"]
 EYES = ["brown", "blue", "green", "gray", "gold", "black", "purple", "red"]
@@ -28,7 +30,6 @@ LANGS = {   # wps = palavras por segundo da narração, medido com a voz padrão
 MIN_SECONDS = 61            # o vídeo final nunca fica abaixo disso (ver encaixe de duração em main.py)
 MAX_SECONDS = 298
 PLAN_SECONDS = (85, 275)    # faixa que o roteiro mira, com folga dos dois lados
-SHOT_WORDS = 11
 IDEA_WORDS = 60             # abaixo disso é só uma ideia: o modelo escreve a história antes
 FULL_WORDS = 230            # entre os dois, o texto é ampliado para passar de 1 minuto
 MAX_STORY_WORDS = 40000
@@ -44,6 +45,7 @@ def _obj(props):
 
 CAST_SCHEMA = _obj({"cast": {"type": "array", "minItems": 1, "maxItems": 14, "items": _obj({
     "name": {"type": "string"},
+    "who": {"type": "string"},
     "kind": _enum(["human", "dragon", "monster", "animal"]),
     "gender": _enum(["female", "male"]),
     "age": _enum(["adult", "child"]),
@@ -59,33 +61,56 @@ CAST_SCHEMA = _obj({"cast": {"type": "array", "minItems": 1, "maxItems": 14, "it
 })}})
 
 
-def shots_schema(names, low, high):
-    return _obj({"shots": {"type": "array", "minItems": low, "maxItems": high, "items": _obj({
-        "narration": {"type": "string"},
+def direction_schema(names: list[str], n: int) -> dict:
+    return _obj({"shots": {"type": "array", "minItems": n, "maxItems": n, "items": _obj({
         "actors": {"type": "array", "maxItems": 3, "items": _enum(names)},
-        "place": _enum(PLACES), "time": _enum(TIMES), "action": _enum(ACTIONS),
-        "emotion": _enum(EMOTIONS), "camera": _enum(CAMERAS), "effect": _enum(EFFECTS), "prop": _enum(PROPS),
+        "place": _enum(PLACES), "time": _enum(TIMES), "action": _enum(ACTIONS), "emotion": _enum(EMOTIONS),
+        "camera": _enum(CAMERAS), "effect": _enum(EFFECTS), "prop": _enum(PROPS), "crowd": _enum(CROWDS), "mood": _enum(MOODS),
     })}})
 
 
-def ask(url: str, model: str, system: str, user: str, schema: dict | None, temperature: float) -> dict | str:
+FIX_SCHEMA = _obj({"fixes": {"type": "array", "maxItems": 5, "items": _obj({"wrong": {"type": "string"}, "right": {"type": "string"}})}})
+
+
+def pull(url: str, model: str, log):
+    log(f"Baixando o modelo {model}, só na primeira vez...")
+    resp = httpx.post(f"{url}/api/pull", json={"model": model, "stream": False}, timeout=3600)
+    if resp.is_error:
+        raise RuntimeError(f"Não consegui baixar o modelo {model}. Confira o OLLAMA_MODEL no .env. ({resp.text[:150]})")
+
+
+def unload(url: str, model: str):
+    """Tira o modelo da placa de vídeo para sobrar memória para a animação."""
+    try:
+        httpx.post(f"{url}/api/generate", json={"model": model, "keep_alive": 0}, timeout=20)
+    except httpx.HTTPError:
+        pass
+
+
+def ask(url: str, model: str, system: str, user: str, schema: dict | None, temperature: float, log=print) -> dict | str:
     body = {
-        "model": model, "stream": False,
+        "model": model, "stream": False, "think": False,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        "options": {"num_ctx": 8192, "temperature": temperature},
+        "options": {"num_ctx": 8192, "temperature": temperature, "repeat_penalty": 1.08},
     }
     if schema:
         body["format"] = schema
-    resp = httpx.post(f"{url}/api/chat", json=body, timeout=900)
+    resp = httpx.post(f"{url}/api/chat", json=body, timeout=1200)
+    if resp.status_code == 404:
+        pull(url, model, log)
+        resp = httpx.post(f"{url}/api/chat", json=body, timeout=1200)
+    if resp.status_code == 400 and "think" in resp.text:
+        body.pop("think")
+        resp = httpx.post(f"{url}/api/chat", json=body, timeout=1200)
     if resp.is_error:
         raise RuntimeError(f"Ollama respondeu {resp.status_code}: {resp.text[:200]}")
-    content = resp.json()["message"]["content"]
+    content = re.sub(r"<think>.*?</think>", "", resp.json()["message"]["content"], flags=re.S)
     if not schema:
         return content.strip()
     try:
         return json.loads(content)
     except json.JSONDecodeError:
-        raise ValueError("o modelo devolveu um roteiro incompleto")
+        raise ValueError("o modelo devolveu uma resposta incompleta")
 
 
 def stems(text: str) -> set[str]:
@@ -96,7 +121,7 @@ def split_sentences(text: str) -> list[tuple[str, bool]]:
     """Frases do texto; o bool marca fim de parágrafo."""
     out = []
     for par in re.split(r"\n+", text.strip()):
-        parts = [p.strip() for p in re.split(r"(?<=[.!?…])\s+", par) if p.strip()]
+        parts = [p.strip() for p in re.split(r"(?<=[.!?…])\s+|(?<=[.!?…][\"”’])\s+(?=[A-ZÀ-Ý\"“])", par) if p.strip()]
         out += [(p, i == len(parts) - 1) for i, p in enumerate(parts)]
     return out
 
@@ -179,6 +204,8 @@ def make_cast(ask_, story: str, looks: dict[str, str]) -> list[dict]:
     system = (
         "You are the casting director of a blocky 3D animated short. List every character that appears in the text: "
         "people, dragons, creatures. Copy each name EXACTLY as written; for unnamed groups use a short label from the text. "
+        "In 'who', state in under 15 words, in the language of the text, who the person is and how they relate to the others "
+        "(whose mother, friend, enemy), only if the text says so. "
         "Follow every physical detail given. When nothing is said, choose looks that fit the role and make each character easy to tell apart "
         "(different hair and outfit colors), with no accessories. For dragons and animals, outfit is the body color. Most important characters first.")
     words = story.split()
@@ -194,6 +221,7 @@ def make_cast(ask_, story: str, looks: dict[str, str]) -> list[dict]:
             old = next((x for x in found if same_person(x["name"], c["name"])), None)
             if old:
                 old["seen"] += 1
+                old["who"] = max(old.get("who", ""), c.get("who", ""), key=len)
                 if len(c["name"]) > len(old["name"]):
                     old["name"] = c["name"]
             else:
@@ -216,62 +244,284 @@ def make_cast(ask_, story: str, looks: dict[str, str]) -> list[dict]:
         raise RuntimeError("Não encontrei personagens no texto. Diga quem participa da história.")
     for c in cast:
         c.pop("seen", None)
+        if not c.get("described") and c["age"] == "child" and c["role"] not in ("civilian",):
+            c["age"] = "adult"           # aluno e soldado são jovens, não crianças
         if c["kind"] in ("dragon", "animal"):
             c["accessories"] = []
     return cast
 
 
-def longer_story(ask_, text: str, language: str, invented: bool, log) -> str:
-    """Ideia curta vira história; texto curto é ampliado. Os dois precisam render mais de 1 minuto."""
-    if invented:
-        system = (
-            f"You write absurd, dramatic viral short stories in {language}, set in a town with one strange rule. "
-            "From the user's idea write ONE story of about 400 words, in short sentences, plain text without titles. "
-            "Give every character a name. Start with the strange rule, escalate every sentence, add a twist and a satisfying ending.")
-    else:
-        system = (
-            f"Rewrite the user's story in {language} as a fuller version of about 400 words, in short sentences, plain text without titles. "
-            "Keep every fact, name and the order of events exactly. You may add what the characters feel, see and say, "
-            "but no new plot events, no new characters and no different ending.")
-    best = ""
+# ------------------------------------------------------------------ narrativa
+STYLE = {
+    "pt": """RUIM (lista de fatos, todo começo igual):
+Lia acha uma carta. Lia mostra a carta ao irmão. Teo fica com medo. Lia percebe que o pai está vivo.
+BOM (história):
+Faltava uma hora para amanhecer quando Lia encontrou a carta, escondida atrás do espelho. A letra era do pai, morto havia três anos. Só que a data no alto da página era de ontem. Quando Teo leu aquilo, ficou branco e trancou a porta. "Ninguém pode saber", ele sussurrou. Mas alguém já sabia, porque do lado de fora a maçaneta começou a girar.""",
+    "en": """BAD (a list of facts, every opening the same):
+Lia finds a letter. Lia shows the letter to her brother. Teo is afraid. Lia realizes her father is alive.
+GOOD (a story):
+It was an hour before dawn when Lia found the letter, hidden behind the mirror. The handwriting belonged to her father, dead for three years. But the date at the top of the page was yesterday. When Teo read it, he went pale and locked the door. "Nobody can know," he whispered. Someone already did, though, because outside, the handle began to turn.""",
+}
+FILLER = {
+    "pt": r"tensão (?:\w+ )?palpável|olhos brilha\w+|expressão séria|mal sabia|vínculo se aprofunda|segredos são revelados|observa com|percebe que|olha para|neste (?:capítulo|trecho|livro)|o texto|a história (?:mostra|conta|fala)|jornada|destino",
+    "en": r"palpable|eyes (?:gleam|sparkl|shin)\w+|little did|bond deepens|secrets are revealed|looks at|realizes that|in this (?:chapter|passage|book)|the (?:text|story) (?:shows|tells)|journey|destiny",
+}
+PRONOUN = {"pt": {"female": "Ela", "male": "Ele"}, "en": {"female": "She", "male": "He"}}
+
+
+def opener(sentence: str) -> str:
+    m = re.match(r"[\W_]*([\wÀ-ÿ'-]+)", sentence)
+    return plain(m.group(1)) if m else ""
+
+
+def critique(text: str, keys: dict, lang: str) -> tuple[float, list[str]]:
+    """Mede se o texto soa como história. Devolve (nota, reclamações para o modelo corrigir)."""
+    sents = [s for s, _ in split_sentences(text)]
+    if len(sents) < 3:
+        return 0, ["It is too short."]
+    names = {k for ks in keys.values() for k in ks}
+    opens = [opener(s) for s in sents]
+    by_name = sum(o in names for o in opens) / len(sents)
+    twins = sum(a == b for a, b in zip(opens, opens[1:])) / len(sents)
+    lens = [len(s.split()) for s in sents]
+    avg = sum(lens) / len(lens)
+    spread = max(lens) - min(lens)
+    filler = re.findall(FILLER[lang], text, re.I)
+    notes = []
+    if by_name > .28:
+        notes.append(f"{round(by_name * 100)}% of the sentences start with a character name. Start most of them with time, place, cause, an object, an action or a pronoun.")
+    if twins > .1:
+        notes.append("Consecutive sentences start with the same word.")
+    if avg < 8:
+        notes.append("It reads like a list of short facts. Connect them with cause and consequence: because, until, but, so, when.")
+    if spread < 8:
+        notes.append("All sentences have the same length. Mix long ones with a few very short ones.")
+    if filler:
+        notes.append(f"Remove these empty phrases and say what really happens: {', '.join(sorted(set(f.lower() for f in filler))[:6])}.")
+    score = 1 - max(0, by_name - .2) * 1.6 - twins * 1.2 - max(0, 9 - avg) * .09 - (spread < 8) * .12 - min(.3, len(filler) * .05)
+    return score, notes
+
+
+def vary_openings(text: str, cast: list[dict], keys: dict, lang: str) -> str:
+    """Rede de segurança: nome repetido no começo de frases seguidas vira pronome."""
+    gender = {k: c["gender"] for c in cast for k in keys[c["name"]]}
+    full = {k: c["name"] for c in cast for k in keys[c["name"]]}
+    out, last = [], None
+    for sent, end in split_sentences(text):
+        who = opener(sent)
+        if who in gender and who == last:
+            pat = rf"^({re.escape(full[who])}|[\wÀ-ÿ'-]+)(?=\s)"
+            sent = re.sub(pat, PRONOUN[lang][gender[who]], sent, count=1, flags=re.I)
+            last = None                  # no máximo um pronome por nome, para não perder o fio
+        else:
+            last = who if who in gender else None
+        out.append(sent + ("\n" if end else " "))
+    return "".join(out).strip()
+
+
+def storyteller(language: str, lang: str) -> str:
+    return (
+        f"You are a gifted storyteller narrating a viral vertical video in {language}. People keep watching because they need to know what happens next.\n"
+        "Write spoken narration as ONE flowing story, in the past tense, never as a list of facts.\n"
+        "- Chain events by cause and consequence. Every sentence must follow from the one before it.\n"
+        "- Vary how sentences begin: time, place, an object, a reaction, 'but', 'because', 'when'. At most one in five may begin with a character name. "
+        "After introducing someone, prefer pronouns.\n"
+        "- Mix longer sentences with a few very short ones. Never more than 26 words.\n"
+        "- Show concrete moments: what someone did, said, lost or risked. Use a short line of dialogue in quotes now and then.\n"
+        "- The first time a character matters, say in a few words who they are to the others.\n"
+        "- No headings, no lists, no comments about the text, no looks or clothes (the viewer sees them), no empty phrases.\n\n"
+        f"{STYLE[lang]}")
+
+
+def tidy(text: str) -> str:
+    text = re.sub(r"^\s*(?:#+.*|\*\*.*\*\*|(?:narra\w+|narrator|narration)\s*:)\s*$", "", text, flags=re.M | re.I)
+    text = re.sub(r"^\s*(?:narra\w+|narrator)\s*:\s*", "", text, flags=re.M | re.I)
+    text = re.sub(r"[*_#`]+", "", text)
+    text = re.sub(r"^\s*[-–—•]\s*", "", text, flags=re.M)
+    return re.sub(r"\n{2,}", "\n", text).strip()
+
+
+def polish(ask_, system: str, user: str, want: int, keys: dict, lang: str, temp: float, log) -> str:
+    """Escreve, avalia e pede para reescrever até soar como história. Fica com a melhor versão."""
+    best, best_score, notes, last = "", -9.0, [], ""
     for attempt in range(3):
-        extra = f"\n\nYour last version had only {len(best.split())} words. Write at least 380 words." if attempt else ""
-        got = ask_(system, text + extra, None, .8 if invented else .5)
-        if len(got.split()) > len(best.split()):
-            best = got
-        if len(best.split()) >= 320:
+        extra = ""
+        if attempt:
+            extra = f"\n\nYour previous version:\n{last}\n\nRewrite it completely, keeping the facts. Problems to fix:\n- " + "\n- ".join(notes)
+        last = tidy(ask_(system, user + extra, None, temp))
+        score, notes = critique(last, keys, lang)
+        size = len(last.split())
+        if size < want * .7:
+            score -= (want * .7 - size) / want
+            notes.append(f"It has only {size} words. Write about {want}, by telling the moments in more detail.")
+        if size > want * 1.5:
+            score -= .25
+            notes.append(f"It has {size} words. Keep it near {want}.")
+        if score > best_score:
+            best, best_score = last, score
+        if not notes or score > .93:
             break
-    log(f"História com {len(best.split())} palavras.")
+    log(f"  nota {best_score:.2f}, {len(best.split())} palavras")
     return best
 
 
-def clean_shot(shot: dict, cast: list[dict], keys: dict, source: str) -> dict | None:
-    line = re.sub(r"\s+", " ", str(shot.get("narration", ""))).strip().strip('"')
-    if not line:
-        return None
-    shot["narration"] = line = fix_names(line, cast, source)
+def check_facts(ask_, passage: str, text: str, who: str) -> str:
+    """Compara a narração com o original e corrige o que o modelo inventou."""
+    data = ask_(
+        "You are a strict fact checker. Compare the NARRATION with the SOURCE. List only sentences of the narration that CONTRADICT the source: "
+        "wrong family relation, wrong person doing something, wrong outcome. Ignore style, added feelings and omitted details. "
+        "'wrong' is the exact sentence copied from the narration; 'right' is the same sentence corrected, in the same language and style. "
+        "If nothing contradicts, return an empty list.",
+        f"Who is who:\n{who}\n\nSOURCE:\n{passage}\n\nNARRATION:\n{text}", FIX_SCHEMA, 0)
+    for f in data.get("fixes", []):
+        wrong, right = str(f.get("wrong", "")).strip(), str(f.get("right", "")).strip()
+        if wrong and right and wrong in text and .4 < len(right.split()) / len(wrong.split()) < 1.8:
+            text = text.replace(wrong, right)
+    return text
+
+
+def write_narration(ask_, story: str, cast: list[dict], keys: dict, lang: str, grown: str | None, log) -> tuple[list[str], bool]:
+    """História em seções de texto corrido. Devolve (seções, precisou condensar)."""
+    language, wps = LANGS[lang]["name"], LANGS[lang]["wps"]
+    low, high = (round(x * wps) for x in PLAN_SECONDS)
+    words = len(story.split())
+    system = storyteller(language, lang)
+    who = "\n".join(f"- {c['name']}: {c.get('who') or c['kind']}" for c in cast)
+    if grown:
+        want = 400
+        task = ("Turn this idea into one complete story, set in a place with one strange rule. Give every character a name, escalate, add a twist and a satisfying ending."
+                if grown == "idea" else
+                "Tell this story in a fuller version. Keep every fact, name, the order and the ending exactly. You may add what people feel, see and say, but no new plot events.")
+        text = polish(ask_, system, f"{task}\nAbout {want} words.\n\n{story}", want, keys, lang, .8 if grown == "idea" else .6, log)
+        return [text], False
+    goal = min(high, max(low, words))
+    dense = words > high * 1.3
+    passages = split_passages(story, max(1, math.ceil(goal / 170)))
+    total = sum(len(p.split()) for p in passages)
+    log(f"{len(passages)} partes, cerca de {goal} palavras.")
+    out: list[str] = []
+    for i, passage in enumerate(passages):
+        want = max(60, round(goal * len(passage.split()) / total))
+        user = f"Who is who:\n{who}\n\n"
+        if out:
+            user += "The story so far ended like this (continue from here, do not repeat it):\n\"" + " ".join(" ".join(out).split()[-90:]) + "\"\n\n"
+        user += (f"Now tell part {i + 1} of {len(passages)}, about {want} words, using ONLY what happens in this source text"
+                 + (". It is longer than the space: choose the events that change the story and skip the rest" if dense else ", without leaving out any event, reason or name")
+                 + f":\n\n{passage}\n\n")
+        if i == 0:
+            user += "Open with the most intriguing fact of this part, so nobody scrolls away. "
+        user += "This is the ending: close the story and leave one strong last sentence." if i == len(passages) - 1 else "End this part on a tense or curious note that pulls into the next one."
+        text = polish(ask_, system, user, want, keys, lang, .65, log)
+        out.append(check_facts(ask_, passage, text, who))
+        log(f"Parte {i + 1}/{len(passages)} escrita")
+    return out, dense
+
+
+# ------------------------------------------------------------------ da narrativa para as cenas
+BREAK = re.compile(r"(?<=[,;:])\s+|\s+(?=(?:e|mas|porque|quando|enquanto|até|and|but|because|when|while|until)\s)")
+
+
+def cut(sentence: str) -> list[str]:
+    """Frase longa rende mais de uma imagem; a voz continua lendo a frase inteira."""
+    n = len(sentence.split())
+    parts = 1 if n <= 13 else 2 if n <= 26 else 3
+    pieces = BREAK.split(sentence)
+    if parts == 1 or len(pieces) == 1:
+        return [sentence]
+    out, cur, goal = [], "", n / parts
+    for k, p in enumerate(pieces):
+        cur = f"{cur} {p}".strip()
+        rest = sum(len(x.split()) for x in pieces[k + 1:])
+        if len(cur.split()) >= goal * .75 and rest >= 4 and len(out) < parts - 1:
+            out.append(cur)
+            cur = ""
+    return out + [cur] if cur else out
+
+
+def make_units(sections: list[str]) -> list[dict]:
+    """Unidade = trecho que a voz lê de uma vez. Frase muito curta se junta à vizinha."""
+    units: list[dict] = []
+    for text in sections:
+        sents = [s for s, _ in split_sentences(text)]
+        i = 0
+        while i < len(sents):
+            cur = [sents[i]]
+            while i + 1 < len(sents) and sum(len(s.split()) for s in cur) < 5:
+                i += 1
+                cur.append(sents[i])
+            units.append({"text": " ".join(cur), "end": False})
+            i += 1
+        if units:
+            units[-1]["end"] = True
+    return units
+
+
+def direct(ask_, lines: list[str], cast: list[dict], keys: dict, log) -> list[dict]:
+    """Escolhe quem aparece, onde e fazendo o quê em cada trecho da narração."""
+    names = [c["name"] for c in cast]
     by_name = {c["name"]: c for c in cast}
-    named = [c["name"] for c in cast if mentions(keys[c["name"]], line)]
-    # quem a narração cita aparece primeiro; no máximo 3 pessoas e 2 dragões
-    order = list(dict.fromkeys(named + [n for n in shot.get("actors", []) if n in by_name]))
-    dragons = [n for n in order if by_name[n]["kind"] == "dragon"][:2]
-    others = [n for n in order if by_name[n]["kind"] != "dragon"][:2 if dragons else 3]
-    shot["actors"] = [by_name[n] for n in others + dragons]
-    if shot.get("action") == "fly" and not dragons:
-        shot["action"] = "talk"
-    if shot.get("action") == "hug" and len(others) < 2:
-        shot["action"] = "talk"
-    return shot
+    who = "; ".join(f"{c['name']} ({c['kind']}, {c.get('who') or c['role']})" for c in cast)
+    system = (
+        "You are the director of an animated 3D short. For each numbered narration line choose one shot that SHOWS what the line says. Rules:\n"
+        "- actors: who is on screen, most important first. Resolve pronouns from the previous lines.\n"
+        "- place: where the story is at that moment. Stay in the same place until the story moves. 'bridge' is any narrow or high crossing, 'arena' is training or trials, "
+        "'hall' is a throne or meeting room, 'dungeon' a prison, 'sky' only with someone flying on a dragon.\n"
+        "- action: the physical action of the line, not 'talk' when something happens. 'fly' only on a dragon; 'magic' when someone uses a power.\n"
+        "- crowd: the extras in the background that make sense there, and mood: what they are doing (watch, cheer, panic, fight, march, or auto for daily life). "
+        "Use crowd 'none' only when the character is truly alone.\n"
+        "- effect: 'none' for ordinary moments. prop: an object the first actor holds, only if the line mentions it.\n"
+        "- Vary the cameras: 'wide' when arriving somewhere, 'closeup' for feelings, 'low' for power, 'orbit' and 'push' for tension.")
+    shots: list[dict] = []
+    for i in range(0, len(lines), 6):
+        batch = lines[i:i + 6]
+        user = f"Characters: {who}\n"
+        if shots:
+            p = shots[-1]
+            user += "Previous lines: " + " ".join(lines[max(0, i - 4):i]) + f"\nLast shot: {p['place']}, {p['time']}, with {', '.join(a['name'] for a in p['actors'])}.\n"
+        user += "\nLines:\n" + "\n".join(f"{k + 1}. {ln}" for k, ln in enumerate(batch))
+        got = ask_(system, user, direction_schema(names, len(batch)), .3).get("shots", [])
+        for k, line in enumerate(batch):
+            d = dict(got[k]) if k < len(got) and isinstance(got[k], dict) else {}
+            prev = shots[-1] if shots else None
+            named = [n for n in names if mentions(keys[n], line)]
+            order = list(dict.fromkeys(named + [n for n in d.get("actors", []) if n in by_name]))
+            if not order:
+                order = [a["name"] for a in prev["actors"][:1]] if prev else names[:1]
+            dragons = [n for n in order if by_name[n]["kind"] == "dragon"][:2]
+            others = [n for n in order if by_name[n]["kind"] != "dragon"][:2 if dragons else 3]
+            pick = lambda key, allowed, default: d[key] if d.get(key) in allowed else default
+            shot = {
+                "narration": line, "actors": [by_name[n] for n in others + dragons],
+                "place": pick("place", PLACES, prev["place"] if prev else "town"), "time": pick("time", TIMES, prev["time"] if prev else "day"),
+                "action": pick("action", ACTIONS, "talk"), "emotion": pick("emotion", EMOTIONS, "neutral"), "camera": pick("camera", CAMERAS, "medium"),
+                "effect": pick("effect", EFFECTS, "none"), "prop": pick("prop", PROPS, "none"),
+                "crowd": pick("crowd", CROWDS, "auto"), "crowdMood": pick("mood", MOODS, "auto"),
+            }
+            if shot["action"] == "fly" and not dragons:
+                shot["action"] = "run"
+            if shot["place"] == "sky" and shot["action"] != "fly":
+                shot["place"] = prev["place"] if prev and prev["place"] != "sky" else "mountain"
+            if shot["action"] in ("hug", "argue") and len(others) < 2:
+                shot["action"] = "talk"
+            shots.append(shot)
+        log(f"Cenas dirigidas: {len(shots)}/{len(lines)}")
+    # variedade: nada de enquadramento repetido, e uma vista aberta sempre que o lugar muda
+    for a, b in zip([None] + shots, shots):
+        if a is None or a["place"] != b["place"]:
+            b["camera"] = "wide" if b["camera"] in ("medium", "closeup") else b["camera"]
+        elif a["camera"] == b["camera"]:
+            b["camera"] = {"medium": "closeup", "closeup": "medium", "wide": "push", "low": "orbit", "orbit": "medium", "push": "closeup"}[b["camera"]]
+    return shots
 
 
 def write_script(text: str, model: str, url: str, lang: str = "en", log: Callable[[str], None] = print) -> dict:
     lang = lang if lang in LANGS else "en"
-    language, wps = LANGS[lang]["name"], LANGS[lang]["wps"]
 
     def ask_(system, user, schema, temp):
+        error = None
         for attempt in range(3):
             try:
-                return ask(url, model, system, user, schema, temp + attempt * .15)
+                return ask(url, model, system, user, schema, temp + attempt * .15, log)
             except (ValueError, httpx.TransportError) as e:   # JSON cortado ou conexão caiu
                 log(f"Tentando de novo: {e}")
                 error = e
@@ -285,91 +535,36 @@ def write_script(text: str, model: str, url: str, lang: str = "en", log: Callabl
         raise RuntimeError(f"O texto tem {words} palavras e o limite é {MAX_STORY_WORDS}. Mande em partes, um capítulo por vez, por exemplo.")
     if not words and not looks:
         raise RuntimeError("Não achei uma história no que você mandou.")
-    grown = None
-    if words < FULL_WORDS:
-        grown = "idea" if words < IDEA_WORDS else "expanded"
+    grown = None if words >= FULL_WORDS else "expanded" if words >= IDEA_WORDS else "idea"
+    dense = False
+    if grown:                            # primeiro a história completa, depois o elenco dela
         who = "\n\nCharacters: " + "; ".join(f"{n} ({d[:160]})" for n, d in looks.items()) if looks else ""
-        story = longer_story(ask_, story + who, language, grown == "idea", log)
-        words = len(story.split())
+        sections, _ = write_narration(ask_, story + who, [], {}, lang, grown, log)
+        cast = make_cast(ask_, sections[0], looks)
+        keys = name_keys([c["name"] for c in cast])
+    else:
+        cast = make_cast(ask_, story, looks)
+        keys = name_keys([c["name"] for c in cast])
+        log(f"Elenco: {', '.join(c['name'] for c in cast)}")
+        sections, dense = write_narration(ask_, story, cast, keys, lang, None, log)
+    source = story + "\n" + text + ("\n" + sections[0] if grown else "")
+    sections = [vary_openings(fix_names(s, cast, source), cast, keys, lang) for s in sections if s.strip()]
+    if not sections:
+        raise RuntimeError("O modelo não escreveu a história. Tente de novo ou troque o OLLAMA_MODEL.")
 
-    cast = make_cast(ask_, story, looks)
-    names = [c["name"] for c in cast]
-    keys = name_keys(names)
-
-    # quantas cenas a história pede, dentro da faixa de duração
-    per_shot = SHOT_WORDS / wps + .15
-    low, high = (round(x / per_shot) for x in PLAN_SECONDS)
-    budget = min(high, max(low, round(words / SHOT_WORDS)))
-    passages = split_passages(story, max(3, min(26, math.ceil(budget / 3.4))))
-    total = sum(len(p.split()) for p in passages)
-    dense = total / budget > 20          # muito texto para 5 minutos: precisa escolher
-    log(f"{len(cast)} personagens, {len(passages)} trechos, cerca de {budget} cenas.")
-
-    rule = (
-        "1. The passage is longer than the space. Keep the events that move the story: who does what, why, and what changes because of it. "
-        "Skip side details, keep the order, never invent events.\n" if dense else
-        "1. Tell ONLY what the passage says, in the same order. Never invent events, and never skip a fact, name or reason.\n")
-    system = (
-        f"You adapt a story into narrated shots for a vertical animated video. Write the narration in {language}. "
-        "The viewer has never heard this story and must understand it only from your narration. "
-        "You receive ONE passage at a time. Rules:\n" + rule +
-        "2. Copy character names exactly. The first time someone appears, say who they are.\n"
-        "3. Each narration is one complete spoken sentence of 8 to 15 words, concrete and dramatic. No generic filler such as "
-        "'their bond deepens' or 'secrets are revealed': say which bond, which secret.\n"
-        "4. Do not repeat what was already narrated, and do not describe hair, eyes or clothes: the viewer sees them.\n"
-        "5. For each shot choose who is on screen and the place, time, action, emotion, camera, effect and prop that SHOW that sentence. "
-        "Use 'fly' only when someone rides or flies on a dragon, 'magic' when someone uses a power, "
-        "effect 'lightning' for lightning powers, and 'none' for ordinary moments. "
-        "The prop is an object the first person holds; use 'none' unless the sentence mentions it. Vary the cameras.")
-
-    def passage_shots(i: int, want: int, told: list[str]) -> tuple[list[dict], list[str]]:
-        passage = passages[i]
-        here = [n for n in names if mentions(keys[n], passage)]
-        user = f"Characters: {', '.join(names)}\n"
-        if told:
-            user += "Already narrated: " + " ".join(told[-5:]) + "\n"
-        if i == 0:
-            user += "This is the opening: the first sentence must hook the viewer using a fact from the passage.\n"
-        if i == len(passages) - 1:
-            user += "This is the ending: the last sentence must close the story.\n"
-        user += f"\nPassage {i + 1} of {len(passages)}:\n{passage}\n\nWrite {want} shots."
-        best, missing = [], here
-        for attempt in range(1 if dense else 2):
-            extra = f"\nYour last version left out: {', '.join(missing)}. Include them." if attempt else ""
-            data = ask_(system, user + extra, shots_schema(names, want, want + 1), .35)
-            got = [s for s in (clean_shot(s, cast, keys, story) for s in data.get("shots", [])) if s]
-            lines = " ".join(s["narration"] for s in got)
-            lost = [n for n in here if not mentions(keys[n], lines)]
-            if got and (not best or len(lost) < len(missing)):
-                best, missing = got, lost
-            if best and not missing:
-                break
-        return best, missing
-
-    seconds = lambda shots: sum(len(s["narration"].split()) / wps + .15 for s in shots)
-    shots: list[dict] = []
-    for _ in range(3):
-        attempt_shots, told = [], []
-        for i, passage in enumerate(passages):
-            want = max(2, min(8, round(budget * len(passage.split()) / total)))
-            best, missing = passage_shots(i, want, told)
-            attempt_shots += best
-            told += [s["narration"] for s in best]
-            log(f"Trecho {i + 1}/{len(passages)} pronto" + (f" (sem citar: {', '.join(missing)})" if missing and not dense else ""))
-        if seconds(attempt_shots) > seconds(shots):
-            shots = attempt_shots
-        if seconds(shots) >= MIN_SECONDS + 6 or not shots:
-            break
-        log(f"Ficou curto ({seconds(shots):.0f} s), refazendo com mais cenas...")
-        budget = round(budget * 1.5)
-    if not shots:
-        raise RuntimeError("O modelo não devolveu nenhuma cena.")
-    last = dict(shots[-1], narration=LANGS[lang]["end"], action="talk", camera="closeup", effect="none", prop="none")
+    units = make_units(sections)
+    units.append({"text": LANGS[lang]["end"], "end": True})
+    lines, owner = [], []
+    for i, u in enumerate(units):
+        for part in cut(u["text"]):
+            lines.append(part)
+            owner.append(i)
+    shots = direct(ask_, lines[:-1], cast, keys, log)
+    last = dict(shots[-1], narration=lines[-1], action="talk", emotion="happy", camera="closeup", effect="none", prop="none")
     last["actors"] = [a for a in cast if a["kind"] == "human"][:1] or last["actors"]
     shots.append(last)
-    # evita dois enquadramentos iguais seguidos
-    for a, b in zip(shots, shots[1:]):
-        if a["camera"] == b["camera"]:
-            b["camera"] = CAMERAS[(CAMERAS.index(b["camera"]) + 1) % 4] if b["camera"] in CAMERAS else "medium"
+    for s, i in zip(shots, owner):
+        s["unit"] = i
+    unload(url, model)
     used = {a["name"] for s in shots for a in s["actors"]}
-    return {"cast": [c for c in cast if c["name"] in used], "shots": shots, "grown": grown, "condensed": dense, "story": story}
+    return {"cast": [c for c in cast if c["name"] in used], "units": units, "shots": shots, "sections": sections, "grown": grown, "condensed": dense}

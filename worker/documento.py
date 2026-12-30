@@ -64,7 +64,7 @@ def _reflow(lines: list[str]) -> str:
     """Junta as linhas que o PDF quebrou no meio da frase."""
     width = max((len(ln) for ln in lines), default=0)
     out: list[str] = []
-    fresh = True
+    fresh, last_line = True, ""
     for ln in lines:
         if not ln:
             # o PDF às vezes põe linha vazia no meio da frase; só separa se a frase acabou

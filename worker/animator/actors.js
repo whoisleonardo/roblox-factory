@@ -1,5 +1,5 @@
 import * as THREE from './vendor/three.module.js';
-import { mesh, mat, glow, rbox, shade, hash, rng, clamp, lerp, ease } from './util.js';
+import { mesh, mat, glow, rbox, shade, hash, rng, clamp, lerp, ease, bake } from './util.js';
 
 const SKIN = { light: '#f3c9a5', tan: '#d99f72', brown: '#a56b43', dark: '#6b4229', pale: '#f5dccb' };
 const COLOR = {
@@ -99,6 +99,8 @@ export class Human {
     this.hair(a, mat(hair, { roughness: .75 }), hash(a.name));
     this.extras(a, mT2, mG, evil);
     this.riding = false;
+    if (this.cape) this.cape.userData.live = true;
+    bake(this.root, [b, ...this.legs, this.torso, ...this.arms, this.head, ...(this.tail ? [this.tail] : [])]);
   }
   hair(a, m, h) {
     const H = this.head, st = a.hairStyle || (a.gender === 'female' ? 'long' : 'short');
@@ -184,6 +186,8 @@ export class Human {
       case 'sneak': walk(3.2, .4); this.torso.rotation.x = .32; this.body.position.y -= .12; L.rotation.x = -.7; R.rotation.x = -.9; this.head.rotation.y = s(p * 2.4) * .55; this.root.position.z = base.z + lerp(-1, 1, u); talk = false; if (emo === 'neutral') emo = 'suspicious'; break;
       case 'hug': if (n >= 2 && i < 2) { this.root.position.x = base.x * lerp(1, .52, ease(clamp(t / .7, 0, 1))); this.root.rotation.y = i ? -1.25 : 1.25; L.rotation.x = R.rotation.x = -1.35; L.rotation.z = .25; R.rotation.z = -.25; this.head.rotation.z = (i ? 1 : -1) * .12; } else { L.rotation.x = R.rotation.x = -1.3; } talk = false; break;
       case 'ride': l.rotation.x = r.rotation.x = -.7; l.rotation.z = -.42; r.rotation.z = .42; this.root.position.y = base.y - 1.55 * this.root.scale.x; L.rotation.x = -.9; R.rotation.x = u > .45 ? lerp(-.9, -2.8, ease(clamp((u - .45) * 4, 0, 1))) : -.9; this.torso.rotation.x = .12; talk = false; break;
+      case 'idle2': talk = false; L.rotation.x = s(p * 1.2) * .06; R.rotation.x = -s(p * 1.2) * .06; this.head.rotation.y = s(p * .8) * .3; break;
+      case 'sit': l.rotation.x = r.rotation.x = -1.45; this.body.position.y = -.78; L.rotation.x = R.rotation.x = -.85 + s(p * 1.3) * .06; L.rotation.z = .16; R.rotation.z = -.16; this.head.rotation.x = .16 + s(p * .7) * .1; break;
       default: // conversar
         if (lead) { R.rotation.x = -.55 + s(p * 4.2) * .3; R.rotation.z = .12; L.rotation.x = -.18 + s(p * 3.1) * .14; this.torso.rotation.y = s(p * 1.6) * .06; }
     }
@@ -191,9 +195,12 @@ export class Human {
       if (this.oneHand) { if (!['fight', 'magic', 'point', 'cheer'].includes(action)) { R.rotation.x = -1.25 + s(p * 2.2) * .05; R.rotation.z = -.12; } }
       else { L.rotation.x = R.rotation.x = -1.12; L.rotation.z = .3; R.rotation.z = -.3; }
     }
+    if (!lead && this.lookYaw && !['run', 'walk', 'fall', 'sit', 'cry', 'fight'].includes(act)) { // quem ouve olha para quem fala e reage
+      this.head.rotation.y = this.lookYaw + s(p * 1.1) * .06; this.head.rotation.x += Math.max(0, s(p * 2.6)) * .1; this.torso.rotation.y += this.lookYaw * .15;
+    }
     if (this.tail) this.tail.rotation.x = -.15 + s(p * 3) * .12;
     if (this.cape) { const a = this.capeG.attributes.position, b = this.capeBase, w = action === 'run' || action === 'fly' ? 1.7 : .55; for (let k = 0; k < a.count; k++) { const y = -b[k * 3 + 1]; a.setZ(k, -y * .16 * w - Math.abs(s(p * 3.2 + y * 1.3 + b[k * 3])) * .11 * y * w); } a.needsUpdate = true; this.capeG.computeVertexNormals(); }
-    const open = talk && s(p * 17) + s(p * 11.3) * .6 > .1, blink = (p % 2.7) < .11;
+    const open = !this.lite && talk && s(p * 17) + s(p * 11.3) * .6 > .1, blink = !this.lite && (p % 2.7) < .11;
     const key = emo + (open || (emo === 'shocked' && lead)) + blink;
     if (key !== this.faceKey) { drawFace(this.canvas.getContext('2d'), emo, { ...this.faceOpt, mouthOpen: open || (emo === 'shocked' && lead), blink }); this.tex.needsUpdate = true; this.faceKey = key; }
   }
@@ -227,6 +234,7 @@ export class Dragon {
     const mem = new THREE.MeshStandardMaterial({ color: dark ? '#7a5a8c' : shade(c, 1.12), roughness: .7, side: 2 });
     const tri = pts => { const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pts.flat(), 3)); g.computeVertexNormals(); return g; };
     this.wings = [-1, 1].map(s => { const p = new THREE.Group(); p.position.set(s * 1.1, .95, 1); this.core.add(p); const bone = mesh(rbox(4, .3, .34, .12), m, s * 2, 0, 0, p); mesh(tri([[0, 0, 0], [s * 4, 0, 0], [0, 0, -3], [s * 4, 0, 0], [s * 3.6, 0, -3.8], [0, 0, -3]]), mem, 0, 0, 0, p); const q = new THREE.Group(); q.position.x = s * 4; p.add(q); const b2 = mesh(rbox(4.4, .22, .26, .1), m, s * 2.1, 0, -.4, q); b2.rotation.y = s * .2; mesh(tri([[0, 0, 0], [s * 4.3, 0, -.85], [-s * .4, 0, -3.8], [s * 4.3, 0, -.85], [s * 2.5, 0, -3.3], [-s * .4, 0, -3.8]]), mem, 0, 0, 0, q); mesh(new THREE.ConeGeometry(.16, .6, 5), horn, 0, .3, .1, q); return { p, q, s }; });
+    bake(this.root, [b, this.core, this.seat, ...this.neck, ...this.tailc, h, this.jaw, ...this.legs, ...this.wings.flatMap(w => [w.p, w.q])]);
   }
   headPos(v) { return this.head.getWorldPosition(v); }
   pose({ t, dur, action, emotion }) {
@@ -251,6 +259,7 @@ export class Beast {
     const h = this.head = new THREE.Group(); h.position.set(0, 2.35, 1.25); b.add(h); mesh(rbox(1.35, 1.2, 1.1, .32), m, 0, 0, 0, h); mesh(rbox(.72, .5, .55, .18), mat(shade(c, 1.4)), 0, -.22, .7, h); mesh(rbox(.26, .18, .14, .06), k, 0, -.05, 1, h);
     for (const s of [-1, 1]) { mesh(new THREE.SphereGeometry(.14, 12, 10), k, s * .34, .16, .55, h, false); mesh(new THREE.SphereGeometry(.05, 8, 6), mat('#fff'), s * .34 - .04, .22, .67, h, false); mesh(new THREE.ConeGeometry(.28, .62, 4), d, s * .45, .78, -.1, h); }
     this.tl = new THREE.Group(); this.tl.position.set(0, 1.9, -1.1); b.add(this.tl); mesh(rbox(.3, .3, 1.2, .14), d, 0, .25, -.5, this.tl);
+    bake(this.root, [b, ...this.legs, h, this.tl]);
   }
   headPos(v) { return this.head.getWorldPosition(v); }
   pose({ t, action }) { const p = t + this.phase, s = Math.sin, mv = ['walk', 'run', 'fight', 'cheer'].includes(action); this.root.position.copy(this.home); this.root.rotation.y = this.face + .3; this.legs.forEach((g, i) => g.rotation.x = mv ? s(p * 9 + (i % 3 ? Math.PI : 0)) * .6 : 0); this.body.position.y = mv ? Math.abs(s(p * 9)) * .2 : 0; this.tl.rotation.y = s(p * 10) * .5; this.head.rotation.z = s(p * 1.8) * .12; }

@@ -2,7 +2,7 @@
 
 Você manda uma história no Telegram e recebe um vídeo vertical animado: bonecos 3D em bloco, cenários, efeitos, narração, legenda e música. Tudo roda no seu PC.
 
-**Telegram -> n8n -> roteiro (Ollama) -> voz (Kokoro) -> animação 3D (Three.js) -> legenda (Whisper) -> FFmpeg -> Telegram**
+**Telegram -> n8n -> roteiro (Gemma 4 no Ollama) -> voz (Kokoro) -> animação 3D (Three.js) -> legenda (Whisper) -> FFmpeg -> Telegram**
 
 > Este README substitui o passo a passo do PDF, que foi escrito para o n8n 1.x.
 
@@ -22,7 +22,7 @@ Você manda uma história no Telegram e recebe um vídeo vertical animado: bonec
    docker compose up -d --build
    docker logs -f ollama-init
    ```
-   Espere o download do modelo terminar (cerca de 4,7 GB, só na primeira vez).
+   Espere o download do modelo terminar (cerca de 7,2 GB, só na primeira vez).
 
 4. **Workflow:**
    - Abra `http://localhost:5678` e crie sua conta local.
@@ -30,7 +30,20 @@ Você manda uma história no Telegram e recebe um vídeo vertical animado: bonec
    - Abra o nó **Enviar no Telegram** e crie a credencial com o token do bot.
    - Clique em **Publish** (era o botão "Active" no n8n 1.x).
 
-5. **Testar:** envie `/start` ao bot e depois a história.
+5. **Estúdio:** abra `http://localhost:8000/estudio` no Chrome ou Edge e deixe a aba aberta. É ela que desenha os vídeos com a placa de vídeo, em Full HD.
+
+6. **Testar:** envie `/start` ao bot e depois a história.
+
+No Windows, das próximas vezes basta dar dois cliques em `iniciar.bat`: ele abre o Docker, sobe o projeto e abre o estúdio.
+
+## O estúdio
+
+| Estúdio | Quem desenha | Resultado |
+|---|---|---|
+| Aberto | Placa de vídeo | Full HD com suavização, relevo, reflexos, brilho e até 12 figurantes por cena |
+| Fechado | Processador | Full HD mais simples, até 6 figurantes, bem mais lento |
+
+Dá para abrir ou fechar no meio de um vídeo: a cena em andamento volta para a fila e o outro assume. A página mostra qual placa está em uso e avisa se o navegador estiver no vídeo integrado.
 
 ## O que mandar
 
@@ -79,21 +92,31 @@ Antes de animar, o bot mostra a duração, o visual de cada personagem e o rotei
 
 ### Vídeos longos
 
-A animação é a parte demorada, e o bot avisa quanto falta. O Telegram só aceita até 50 MB de um bot: acima disso, chega uma cópia menor, e o vídeo em Full HD fica em `shared/output/`.
+O bot avisa quanto falta. O Telegram só aceita até 50 MB de um bot, então vídeos longos chegam lá mais comprimidos. **Para postar, use sempre o original em `shared/output/`.**
+
+## Como o roteiro é escrito
+
+1. O modelo lista os personagens e quem é quem.
+2. Escreve a história em texto corrido, parte por parte, ligando causa e consequência.
+3. Um avaliador reprova texto com cara de lista (frases começando sempre por nome, frases curtas demais, clichês) e pede outra versão, até duas vezes.
+4. Outra passagem compara com o seu texto e corrige o que tiver sido inventado.
+5. Só então a narrativa é dividida em cenas, e o modelo escolhe lugar, ação, câmera e figurantes de cada uma.
 
 ## Ajustes no `.env`
 
 | Opção | Para que serve |
 |---|---|
 | `TTS_VOICE_PT` e `TTS_VOICE_EN` | Outras vozes do Kokoro para cada idioma |
-| `ANIM_WIDTH` | `540` rápido, `720` padrão, `1080` mais nítido e lento |
-| `ANIM_WORKERS` | Cenas animadas ao mesmo tempo |
+| `OLLAMA_MODEL` | Modelo que escreve o roteiro |
+| `ANIM_WIDTH` e `ANIM_WORKERS` | Só com o estúdio fechado: largura do vídeo e cenas ao mesmo tempo no processador |
 
 Depois de mudar, rode `docker compose up -d`.
 
 ## O que a animação sabe fazer
 
-Personagens humanos, dragões, monstros e animais; 13 cenários, 16 ações, 9 emoções, 9 efeitos e 12 objetos. As listas ficam no começo de `worker/roteiro.py`, o vocabulário de aparência em `worker/aparencia.py` e os desenhos em `worker/animator/`.
+Personagens humanos, dragões, monstros e animais; 17 cenários com objetos, clima e luz próprios; figurantes que conversam, trabalham, torcem, fogem, lutam ou marcham; 16 ações, 9 emoções, 9 efeitos e 12 objetos.
+
+As listas ficam no começo de `worker/roteiro.py`, o vocabulário de aparência em `worker/aparencia.py` e os desenhos em `worker/animator/`.
 
 ## Quem pode usar o bot
 

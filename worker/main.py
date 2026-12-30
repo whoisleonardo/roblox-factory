@@ -18,7 +18,7 @@ from pydantic import BaseModel
 from pydub import AudioSegment
 from pydub.silence import detect_leading_silence
 
-from animador import animate
+from animador import animate, board, router as studio_router
 from aparencia import split_text, summary
 from documento import EXTENSIONS, MAX_BYTES, DocumentError, read_document
 from legenda import time_words, write_ass
@@ -35,7 +35,7 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 TOKEN_PLACEHOLDER = "COLE_SEU_TOKEN_DO_BOTFATHER_AQUI"
 OLLAMA_URL = os.getenv("OLLAMA_URL") or "http://ollama:11434"
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL") or "qwen2.5:7b"
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL") or "gemma4:12b-it-qat"
 VOICES = {
     "pt": os.getenv("TTS_VOICE_PT") or "pf_dora",
     "en": os.getenv("TTS_VOICE_EN") or "af_heart",
@@ -293,6 +293,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+app.include_router(studio_router)
 
 
 class RenderRequest(BaseModel):
@@ -357,25 +358,26 @@ def change_tempo(seg: AudioSegment, factor: float, folder: Path) -> AudioSegment
     return AudioSegment.from_wav(dst)
 
 
-def fit_duration(segs: list[AudioSegment], folder: Path) -> tuple[list[AudioSegment], int, list[int]]:
-    """Encaixa a narração entre 1 e 5 minutos. Devolve falas, pausa em ms e índices das cenas que ficam."""
-    keep, pause = list(range(len(segs))), PAUSE_MS
-    total = lambda: (sum(len(segs[i]) for i in keep) + pause * len(keep)) / 1000
+def fit_duration(segs: list[AudioSegment], ends: list[bool], folder: Path) -> tuple[list[AudioSegment], list[int], list[int]]:
+    """Encaixa a narração entre 1 e 5 minutos. Devolve falas, pausa depois de cada uma (ms) e índices que ficam."""
+    keep, pauses = list(range(len(segs))), [420 if e else PAUSE_MS for e in ends]
+    total = lambda: sum(len(segs[i]) + pauses[i] for i in keep) / 1000
     if total() > MAX_SECONDS:
-        factor = min(1.2, total() / MAX_SECONDS * 1.005)
+        factor = min(1.18, total() / MAX_SECONDS * 1.005)
         segs = [change_tempo(s, factor, folder) for s in segs]
-        while total() > MAX_SECONDS and len(keep) > 3:   # raro: tira cenas do miolo, espaçadas
+        while total() > MAX_SECONDS and len(keep) > 3:   # raro: tira falas do miolo, espaçadas
             excess = max(1, round((total() - MAX_SECONDS) / (total() / len(keep))))
             step = (len(keep) - 2) / excess
             drop = {keep[1 + int(k * step + step / 2)] for k in range(excess)}
             keep = [i for i in keep if i not in drop]
     elif total() < MIN_SECONDS:
-        speech = sum(len(s) for s in segs)
-        pause = min(450, max(PAUSE_MS, int((MIN_SECONDS * 1000 - speech) / len(segs)) + 1))
+        extra = min(350, int((MIN_SECONDS - total()) * 1000 / len(segs)) + 1)
+        pauses = [p + extra for p in pauses]
         if total() < MIN_SECONDS:
-            factor = max(.87, speech / (MIN_SECONDS * 1000 - pause * len(segs)) * .995)
-            segs = [change_tempo(s, factor, folder) for s in segs]
-    return segs, pause, keep
+            speech = sum(len(x) for x in segs)
+            factor = max(.87, speech / (MIN_SECONDS * 1000 - sum(pauses)) * .995)
+            segs = [change_tempo(x, factor, folder) for x in segs]
+    return segs, pauses, keep
 
 
 def telegram_copy(master: Path, seconds: float, folder: Path) -> Path:
@@ -383,9 +385,8 @@ def telegram_copy(master: Path, seconds: float, folder: Path) -> Path:
     if master.stat().st_size <= TELEGRAM_LIMIT:
         return master
     out = master.with_name(master.stem + "_telegram.mp4")
-    kbps = int(TELEGRAM_LIMIT * 8 / seconds / 1000 * .97) - 128
-    size = ["-vf", "scale=720:1280:flags=lanczos"] if kbps < 2600 else []
-    video = ["-i", str(master), *size, "-c:v", "libx264", "-preset", "fast", "-b:v", f"{kbps}k", "-passlogfile", str(folder / "x264")]
+    kbps = int(TELEGRAM_LIMIT * 8 / seconds / 1000 * .97) - 128   # continua em Full HD
+    video = ["-i", str(master), "-c:v", "libx264", "-preset", "medium", "-b:v", f"{kbps}k", "-passlogfile", str(folder / "x264")]
     run_ffmpeg(["ffmpeg", "-y", *video, "-pass", "1", "-an", "-f", "null", os.devnull])
     run_ffmpeg(["ffmpeg", "-y", *video, "-pass", "2", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)])
     return out
@@ -400,9 +401,9 @@ def clock(seconds: float) -> str:
     return f"{int(seconds) // 60}min{int(seconds) % 60:02d}s"
 
 
-def send_script(chat_id: int, script: dict, lines: list[str], seconds: float):
+def send_script(chat_id: int, script: dict, units: list[dict], scenes: int, seconds: float, model: str):
     """Mostra o roteiro e o visual dos personagens antes da parte demorada."""
-    msg = [f"Roteiro pronto: {len(lines)} cenas, {clock(seconds)} de vídeo. Começando a animação."]
+    msg = [f"Roteiro pronto: {scenes} cenas, {clock(seconds)} de vídeo. Começando a animação."]
     if script["grown"] == "idea":
         msg.append("Era uma ideia curta, então inventei a história.")
     elif script["grown"] == "expanded":
@@ -411,10 +412,15 @@ def send_script(chat_id: int, script: dict, lines: list[str], seconds: float):
         msg.append("O texto é longo para 5 minutos, então fiquei com os acontecimentos principais.")
     if seconds < 60:
         msg.append("Atenção: mesmo ampliando, ficou com menos de 1 minuto. Mande mais detalhes da história para render mais.")
+    if model.startswith("qwen2.5"):
+        msg.append("Dica: seu .env ainda usa o qwen2.5, que escreve mal. Troque por OLLAMA_MODEL=gemma4:12b-it-qat.")
+    if not board.studio_open():
+        msg.append("O estúdio está fechado, então vou desenhar no processador, bem mais devagar e com menos efeitos. "
+                   "Para usar a placa de vídeo, abra http://localhost:8000/estudio no Chrome do PC. Pode ser agora, eu troco na hora.")
     mark = lambda c: "" if c.get("described") else " (visual escolhido por mim)"
     msg.append("\nPersonagens:\n" + "\n".join(f"- {summary(c)}{mark(c)}" for c in script["cast"]))
     notify(chat_id, "\n".join(msg))
-    send_text_file(chat_id, "roteiro.txt", "\n".join(lines) + "\n", "Roteiro completo")
+    send_text_file(chat_id, "roteiro.txt", "".join(u["text"] + ("\n\n" if u["end"] else " ") for u in units), "Roteiro completo")
 
 
 def make_video(req: RenderRequest):
@@ -426,25 +432,30 @@ def make_video(req: RenderRequest):
         # 1. Roteiro: o texto vira cenas, trecho por trecho
         script = write_script(
             req.text, req.model or OLLAMA_MODEL, OLLAMA_URL, req.lang, log=lambda m: print(f"[roteiro] {m}"))
-        shots = script["shots"]
+        units = script["units"]
 
-        # 2. Narração: define a duração de cada cena, em quadros acumulados para não desalinhar
+        # 2. Narração: a voz lê frases inteiras; cada frase pode render mais de uma cena
         with httpx.Client(timeout=120) as client:
-            segs = [speak(client, s["narration"], req.lang, tmp_dir / f"fala_{i}.mp3") for i, s in enumerate(shots)]
-        segs, pause, keep = fit_duration(segs, tmp_dir)
-        shots, segs = [shots[i] for i in keep], [segs[i] for i in keep]
-        lines = [s["narration"] for s in shots]
+            segs = [speak(client, u["text"], req.lang, tmp_dir / f"fala_{i}.mp3") for i, u in enumerate(units)]
+        segs, pauses, keep = fit_duration(segs, [u["end"] for u in units], tmp_dir)
         narration = AudioSegment.empty()
-        windows, frames, frames_done = [], [], 0
-        for seg in segs:
-            start = len(narration) / 1000.0
-            windows.append((start, start + len(seg) / 1000.0))
-            narration += seg + AudioSegment.silent(duration=pause)
-            total = round(len(narration) / 1000.0 * FPS)
-            frames.append(total - frames_done)
-            frames_done = total
+        shots, windows, frames, frames_done = [], [], [], 0
+        for i in keep:
+            parts = [x for x in script["shots"] if x["unit"] == i]
+            start, spoken = len(narration) / 1000.0, len(segs[i]) / 1000.0
+            narration += segs[i] + AudioSegment.silent(duration=pauses[i])
+            weights = [len(x["narration"]) + 4 for x in parts]
+            for k, x in enumerate(parts):
+                a = start + spoken * sum(weights[:k]) / sum(weights)
+                b = start + spoken * sum(weights[:k + 1]) / sum(weights)
+                shots.append(x)
+                windows.append((a, b))
+                total = round((b if k < len(parts) - 1 else len(narration) / 1000.0) * FPS)
+                frames.append(total - frames_done)
+                frames_done = total
+        lines = [x["narration"] for x in shots]
         seconds = frames_done / FPS
-        send_script(req.chat_id, script, lines, seconds)
+        send_script(req.chat_id, script, [units[i] for i in keep], len(shots), seconds, req.model or OLLAMA_MODEL)
         narration = narration.apply_gain(-17.5 - narration.dBFS)  # voz sempre no mesmo volume
         narration_path = tmp_dir / "narration.mp3"
         narration.export(narration_path, format="mp3")
@@ -455,7 +466,7 @@ def make_video(req: RenderRequest):
 
         # 4. Animação 3D das cenas
         specs = [
-            {**shot, "seed": f"{idx}-{shot['narration']}", "placeSeed": "v1", "duration": frames[idx] / FPS}
+            {**shot, "seed": f"{idx}-{shot['narration']}", "placeSeed": job_id, "duration": frames[idx] / FPS}
             for idx, shot in enumerate(shots)
         ]
         print(f"[worker] Animando {len(specs)} cenas ({frames_done / FPS:.0f} s de vídeo)...")
@@ -488,8 +499,8 @@ def make_video(req: RenderRequest):
                 "-filter_complex",
                 f"[0:v]{subs}[v];[2:a]volume=0.14[bgm];[1:a][bgm]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=false[a]",
                 "-map", "[v]", "-map", "[a]",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-                "-c:a", "aac", "-b:a", "128k",
+                "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+                "-c:a", "aac", "-b:a", "192k",
                 "-movflags", "+faststart",
                 str(output_file),
             ])
@@ -500,8 +511,8 @@ def make_video(req: RenderRequest):
                 "-i", str(narration_path),
                 "-vf", subs,
                 "-map", "0:v", "-map", "1:a",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-                "-c:a", "aac", "-b:a", "128k",
+                "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+                "-c:a", "aac", "-b:a", "192k",
                 "-movflags", "+faststart",
                 str(output_file),
             ])
@@ -510,7 +521,7 @@ def make_video(req: RenderRequest):
         to_send = telegram_copy(output_file, seconds, tmp_dir)
         print(f"[worker] Vídeo pronto: {output_file.name} ({clock(seconds)})")
         if to_send != output_file:
-            notify(req.chat_id, f"Vai chegar uma cópia menor por causa do limite do Telegram. O vídeo em Full HD está em shared/output/{output_file.name}")
+            notify(req.chat_id, f"No Telegram vai uma cópia mais comprimida, por causa do limite de 50 MB. Para postar, use o original: shared/output/{output_file.name}")
         try:
             httpx.post(
                 req.callback_url,
