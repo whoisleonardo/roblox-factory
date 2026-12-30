@@ -7,6 +7,9 @@ services:
       - "127.0.0.1:11434:11434"
     volumes:
       - ollama_data:/root/.ollama
+    environment:
+      # mantém o modelo na placa entre um trecho do roteiro e outro
+      - OLLAMA_KEEP_ALIVE=15m
     # Remova o bloco 'deploy' abaixo se for rodar apenas na CPU (sem GPU NVIDIA)
     deploy:
       resources:
@@ -68,6 +71,11 @@ services:
       - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5:7b}
       - N8N_INBOUND_WEBHOOK=http://n8n:5678/webhook/telegram-in
       - TTS_BASE_URL=http://kokoro-tts:8880/v1
+      - OLLAMA_URL=http://ollama:11434
+      - VIDEO_LANG=${VIDEO_LANG:-en}
+      - TTS_VOICE=${TTS_VOICE:-}
+      - ANIM_WIDTH=${ANIM_WIDTH:-720}
+      - ANIM_WORKERS=${ANIM_WORKERS:-}
       - SHARED_DIR=/shared
     volumes:
       - ./shared:/shared

@@ -2,6 +2,8 @@ fastapi==0.115.6
 uvicorn==0.34.0
 httpx==0.28.1
 pydub==0.25.1
+playwright==1.66.1
+pypdf==7.4.2
 faster-whisper==1.2.1
 # Dependências do faster-whisper travadas para o build não quebrar sozinho no futuro
 ctranslate2==4.9.5

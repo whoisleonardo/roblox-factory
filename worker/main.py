@@ -4,10 +4,11 @@ import random
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import List, Optional
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI
@@ -16,25 +17,46 @@ from pydantic import BaseModel
 from pydub import AudioSegment
 from pydub.silence import detect_leading_silence
 
+from animador import animate
+from aparencia import split_text, summary
+from documento import EXTENSIONS, MAX_BYTES, DocumentError, read_document
+from legenda import time_words, write_ass
+from roteiro import MAX_SECONDS, MIN_SECONDS, write_script
+
 TTS_BASE_URL = os.getenv("TTS_BASE_URL", "http://kokoro-tts:8880/v1")
 SHARED_DIR = Path(os.getenv("SHARED_DIR", "/shared"))
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 N8N_INBOUND_WEBHOOK = os.getenv("N8N_INBOUND_WEBHOOK", "http://n8n:5678/webhook/telegram-in")
 
-CLIPS_DIR = SHARED_DIR / "assets" / "clips"
 MUSIC_DIR = SHARED_DIR / "assets" / "music"
 OUTPUT_DIR = SHARED_DIR / "output"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 TOKEN_PLACEHOLDER = "COLE_SEU_TOKEN_DO_BOTFATHER_AQUI"
+OLLAMA_URL = os.getenv("OLLAMA_URL") or "http://ollama:11434"
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL") or "qwen2.5:7b"
+VIDEO_LANG = (os.getenv("VIDEO_LANG") or "en").lower()
+VOICE = os.getenv("TTS_VOICE") or {"pt": "pf_dora"}.get(VIDEO_LANG, "af_heart")
+FONTS_DIR = Path(__file__).parent / "fonts"
 ALLOWED_USER_IDS = {
     int(x) for x in os.getenv("TELEGRAM_ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x
 }
 OWNER_FILE = SHARED_DIR / "bot_owner.txt"
-VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm"}
 FPS = 30
-HELP_TEXT = "Bot pronto! Me mande a ideia de uma história e eu devolvo o vídeo."
+HELP_TEXT = (
+    "Bot pronto! Mande a história em mensagem ou em arquivo .pdf, .md ou .txt. "
+    "O vídeo segue o seu texto e dura de 1 a 5 minutos, conforme a história. "
+    "Se mandar só uma ideia curta, eu invento o resto.\n\n"
+    "Para escolher o visual dos personagens, comece assim:\n\n"
+    "Personagens:\n"
+    "- Nina: mulher de cabelo castanho com pontas prateadas, olhos verdes, jaqueta preta\n"
+    "- Umbra: dragão preto de olhos dourados\n\n"
+    "História:\n"
+    "Era uma vez..."
+)
+TELEGRAM_LIMIT = 46_000_000     # bots enviam até 50 MB; a folga evita recusa
+PAUSE_MS = 140
+render_lock = threading.Lock()  # um vídeo por vez; os outros esperam na fila
 
 whisper_model = WhisperModel("base", device="cpu", compute_type="int8")
 
@@ -67,16 +89,52 @@ def notify(chat_id: int, text: str):
         print(f"[aviso] Não consegui avisar no Telegram: {type(e).__name__}")
 
 
+def send_text_file(chat_id: int, name: str, content: str, caption: str):
+    if not telegram_configured():
+        return
+    try:
+        httpx.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendDocument",
+            data={"chat_id": str(chat_id), "caption": caption[:1000]},
+            files={"document": (name, content.encode("utf-8"), "text/plain")},
+            timeout=30,
+        )
+    except Exception as e:
+        print(f"[aviso] Não consegui enviar {name}: {type(e).__name__}")
+
+
+async def download_document(client: httpx.AsyncClient, doc: dict) -> str:
+    """Baixa o arquivo que o usuário mandou no Telegram e devolve o texto dele."""
+    name = doc.get("file_name") or "arquivo"
+    if not name.lower().endswith(EXTENSIONS):
+        raise DocumentError("Só consigo ler .pdf, .md e .txt.")
+    if (doc.get("file_size") or 0) > MAX_BYTES:
+        raise DocumentError("Esse arquivo passa de 20 MB, o limite do Telegram para bots.")
+    api = "https://api.telegram.org"
+    info = (await client.get(f"{api}/bot{TELEGRAM_TOKEN}/getFile", params={"file_id": doc["file_id"]})).json()
+    if not info.get("ok"):
+        raise DocumentError("O Telegram não liberou esse arquivo. Tente mandar de novo.")
+    resp = await client.get(f"{api}/file/bot{TELEGRAM_TOKEN}/{info['result']['file_path']}")
+    if resp.is_error:
+        raise DocumentError("Não consegui baixar o arquivo do Telegram. Tente mandar de novo.")
+    return await asyncio.to_thread(read_document, name, resp.content)
+
+
 async def handle_message(client: httpx.AsyncClient, msg: dict):
     text = (msg.get("text") or "").strip()
+    doc = msg.get("document")
     chat_id = msg.get("chat", {}).get("id")
     user_id = msg.get("from", {}).get("id")
-    if not (text and chat_id and user_id):
+    if not chat_id or not user_id:
+        return
+    if not text and not doc:
+        if user_id in allowed_users():
+            await asyncio.to_thread(notify, chat_id, "Mande a história em texto ou em arquivo .pdf, .md ou .txt.")
         return
 
     is_command = text.startswith("/")
     users = allowed_users()
-    if not users and text.split()[0] == "/start":
+    if not users and text.split()[:1] == ["/start"]:
         OWNER_FILE.write_text(str(user_id))
         users = {user_id}
         print(f"[poller] Usuário {user_id} agora é o dono do bot.")
@@ -89,7 +147,16 @@ async def handle_message(client: httpx.AsyncClient, msg: dict):
         await asyncio.to_thread(notify, chat_id, HELP_TEXT)
         return
 
-    print(f"[poller] Mensagem recebida de {chat_id}: {text[:60]}")
+    if doc:
+        try:
+            text = await download_document(client, doc)
+        except DocumentError as e:
+            await asyncio.to_thread(notify, chat_id, str(e))
+            return
+        caption = (msg.get("caption") or "").strip()
+        if caption and split_text(caption)[1]:   # legenda do arquivo com a aparência dos personagens
+            text = f"{caption}\nHistória:\n{text}"
+    print(f"[poller] História recebida de {chat_id}: {len(text.split())} palavras")
     try:
         resp = await client.post(
             N8N_INBOUND_WEBHOOK,
@@ -106,7 +173,7 @@ async def handle_message(client: httpx.AsyncClient, msg: dict):
     elif resp.is_error:
         reply = f"O n8n respondeu com erro {resp.status_code}. Veja: docker logs n8n"
     else:
-        reply = "Ideia recebida! Escrevendo o roteiro e montando o vídeo..."
+        reply = f"Recebido, {len(text.split())} palavras. Escrevendo o roteiro..."
     await asyncio.to_thread(notify, chat_id, reply)
 
 
@@ -159,15 +226,10 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 
-class Scene(BaseModel):
-    narration: str
-    tag: Optional[str] = None
-
-
 class RenderRequest(BaseModel):
     chat_id: int
-    music: str = "snowfall"
-    scenes: List[Scene]
+    text: str
+    model: str = ""
     callback_url: str
 
 
@@ -185,88 +247,19 @@ def trim_silence(audio: AudioSegment, silence_thresh: float = -40.0) -> AudioSeg
     return audio[start : duration - end]
 
 
-def list_clips(folder: Path) -> list[Path]:
-    return [p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXTS]
-
-
-def pick_clip(tag: Optional[str], used: dict[Path, int]) -> Path:
-    """Sorteia um clipe da tag ou solto em clips/ (serve para qualquer cena), preferindo os menos usados."""
-    folders = {d.name.lower(): d for d in CLIPS_DIR.iterdir() if d.is_dir()}
-    tag_dir = folders.get((tag or "").lower().strip())
-    candidates = [p for p in list_clips(CLIPS_DIR) if p.parent == CLIPS_DIR or tag_dir in p.parents]
-    if not candidates:
-        candidates = list_clips(CLIPS_DIR)
-    if not candidates:
-        raise RuntimeError("Nenhum clipe encontrado em shared/assets/clips")
-    least = min(used.get(c, 0) for c in candidates)
-    choice = random.choice([c for c in candidates if used.get(c, 0) == least])
-    used[choice] = used.get(choice, 0) + 1
-    return choice
-
-
-def clip_duration(path: Path) -> float:
-    out = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
-        capture_output=True, text=True,
-    ).stdout.strip()
-    try:
-        return float(out)
-    except ValueError:
-        return 0.0
-
-
-def pick_music(name: str) -> Path | None:
-    exact = MUSIC_DIR / f"{name}.mp3"
-    if exact.exists():
-        return exact
+def pick_music() -> Path | None:
     all_music = list(MUSIC_DIR.glob("*.mp3"))
     return random.choice(all_music) if all_music else None
 
 
-def fmt_ass_time(seconds: float) -> str:
-    cs = round(seconds * 100)
-    return f"{cs // 360000}:{cs // 6000 % 60:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
-
-
-def build_ass_subtitles(audio_path: Path, ass_path: Path):
-    segments, _ = whisper_model.transcribe(str(audio_path), word_timestamps=True)
-    words = []
-    for seg in segments:
-        if seg.words:
-            for w in seg.words:
-                clean = w.word.strip()
-                if clean:
-                    words.append((w.start, w.end, clean.upper()))
-
-    header = """[Script Info]
-ScriptType: v4.00+
-PlayResX: 1080
-PlayResY: 1920
-
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: TikTok,DejaVu Sans,84,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,2,2,60,60,520,1
-
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"""
-    lines = [header]
-    chunk_size = 3
-    for i in range(0, len(words), chunk_size):
-        chunk = words[i : i + chunk_size]
-        for active_idx, (w_start, w_end, _) in enumerate(chunk):
-            styled = []
-            for idx, (_, _, text) in enumerate(chunk):
-                if idx == active_idx:
-                    styled.append(r"{\c&H00FFFF&}" + text + r"{\c&HFFFFFF&}")
-                else:
-                    styled.append(text)
-            dialogue = " ".join(styled)
-            lines.append(
-                f"Dialogue: 0,{fmt_ass_time(w_start)},{fmt_ass_time(w_end)},TikTok,,0,0,0,,{dialogue}\n"
-            )
-
-    ass_path.write_text("".join(lines), encoding="utf-8")
+def listen(audio_path: Path) -> list[tuple[float, float, str]]:
+    """Tempo de cada palavra ouvida pelo Whisper. Se falhar, a legenda usa o tempo estimado."""
+    try:
+        segments, _ = whisper_model.transcribe(str(audio_path), word_timestamps=True, language=VIDEO_LANG)
+        return [(w.start, w.end, w.word) for seg in segments for w in seg.words or []]
+    except Exception as e:
+        print(f"[worker] Whisper falhou, usando tempo estimado: {e}")
+        return []
 
 
 def run_ffmpeg(cmd: list[str]):
@@ -276,89 +269,146 @@ def run_ffmpeg(cmd: list[str]):
         raise RuntimeError(f"FFmpeg falhou: {tail}")
 
 
+def speak(client: httpx.Client, text: str, path: Path) -> AudioSegment:
+    resp = client.post(
+        f"{TTS_BASE_URL}/audio/speech",
+        json={"model": "kokoro", "input": text, "voice": VOICE, "response_format": "mp3", "speed": 1.12},
+    )
+    resp.raise_for_status()
+    path.write_bytes(resp.content)
+    return trim_silence(AudioSegment.from_mp3(path))
+
+
+def change_tempo(seg: AudioSegment, factor: float, folder: Path) -> AudioSegment:
+    """Muda a velocidade da fala sem mudar o tom."""
+    src, dst = folder / "tempo_in.wav", folder / "tempo_out.wav"
+    seg.export(src, format="wav")
+    run_ffmpeg(["ffmpeg", "-y", "-i", str(src), "-af", f"atempo={factor:.4f}", str(dst)])
+    return AudioSegment.from_wav(dst)
+
+
+def fit_duration(segs: list[AudioSegment], folder: Path) -> tuple[list[AudioSegment], int, list[int]]:
+    """Encaixa a narração entre 1 e 5 minutos. Devolve falas, pausa em ms e índices das cenas que ficam."""
+    keep, pause = list(range(len(segs))), PAUSE_MS
+    total = lambda: (sum(len(segs[i]) for i in keep) + pause * len(keep)) / 1000
+    if total() > MAX_SECONDS:
+        factor = min(1.2, total() / MAX_SECONDS * 1.005)
+        segs = [change_tempo(s, factor, folder) for s in segs]
+        while total() > MAX_SECONDS and len(keep) > 3:   # raro: tira cenas do miolo, espaçadas
+            excess = max(1, round((total() - MAX_SECONDS) / (total() / len(keep))))
+            step = (len(keep) - 2) / excess
+            drop = {keep[1 + int(k * step + step / 2)] for k in range(excess)}
+            keep = [i for i in keep if i not in drop]
+    elif total() < MIN_SECONDS:
+        speech = sum(len(s) for s in segs)
+        pause = min(450, max(PAUSE_MS, int((MIN_SECONDS * 1000 - speech) / len(segs)) + 1))
+        if total() < MIN_SECONDS:
+            factor = max(.87, speech / (MIN_SECONDS * 1000 - pause * len(segs)) * .995)
+            segs = [change_tempo(s, factor, folder) for s in segs]
+    return segs, pause, keep
+
+
+def telegram_copy(master: Path, seconds: float, folder: Path) -> Path:
+    """Versão que cabe no limite do Telegram. O original em Full HD continua em shared/output."""
+    if master.stat().st_size <= TELEGRAM_LIMIT:
+        return master
+    out = master.with_name(master.stem + "_telegram.mp4")
+    kbps = int(TELEGRAM_LIMIT * 8 / seconds / 1000 * .97) - 128
+    size = ["-vf", "scale=720:1280:flags=lanczos"] if kbps < 2600 else []
+    video = ["-i", str(master), *size, "-c:v", "libx264", "-preset", "fast", "-b:v", f"{kbps}k", "-passlogfile", str(folder / "x264")]
+    run_ffmpeg(["ffmpeg", "-y", *video, "-pass", "1", "-an", "-f", "null", os.devnull])
+    run_ffmpeg(["ffmpeg", "-y", *video, "-pass", "2", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)])
+    return out
+
+
 def process_video(req: RenderRequest):
+    with render_lock:
+        make_video(req)
+
+
+def clock(seconds: float) -> str:
+    return f"{int(seconds) // 60}min{int(seconds) % 60:02d}s"
+
+
+def send_script(chat_id: int, script: dict, lines: list[str], seconds: float):
+    """Mostra o roteiro e o visual dos personagens antes da parte demorada."""
+    msg = [f"Roteiro pronto: {len(lines)} cenas, {clock(seconds)} de vídeo. Começando a animação."]
+    if script["grown"] == "idea":
+        msg.append("Era uma ideia curta, então inventei a história.")
+    elif script["grown"] == "expanded":
+        msg.append("Seu texto era curto para 1 minuto, então ampliei com detalhes, sem mudar os acontecimentos.")
+    if script["condensed"]:
+        msg.append("O texto é longo para 5 minutos, então fiquei com os acontecimentos principais.")
+    if seconds < 60:
+        msg.append("Atenção: mesmo ampliando, ficou com menos de 1 minuto. Mande mais detalhes da história para render mais.")
+    mark = lambda c: "" if c.get("described") else " (visual escolhido por mim)"
+    msg.append("\nPersonagens:\n" + "\n".join(f"- {summary(c)}{mark(c)}" for c in script["cast"]))
+    notify(chat_id, "\n".join(msg))
+    send_text_file(chat_id, "roteiro.txt", "\n".join(lines) + "\n", "Roteiro completo")
+
+
+def make_video(req: RenderRequest):
     job_id = uuid.uuid4().hex[:10]
     tmp_dir = Path(tempfile.mkdtemp(prefix=f"roblox_{job_id}_"))
     output_file = OUTPUT_DIR / f"video_{job_id}.mp4"
 
     try:
-        full_narration = AudioSegment.empty()
-        clip_list_file = tmp_dir / "clips.txt"
-        clip_entries = []
-        used_clips: dict[Path, int] = {}
-        frames_done = 0
+        # 1. Roteiro: o texto vira cenas, trecho por trecho
+        script = write_script(
+            req.text, req.model or OLLAMA_MODEL, OLLAMA_URL, VIDEO_LANG, log=lambda m: print(f"[roteiro] {m}"))
+        shots = script["shots"]
 
-        with httpx.Client(timeout=60) as client:
-            for idx, scene in enumerate(req.scenes):
-                if not scene.narration.strip():
-                    continue
-
-                # 1. Gera TTS no Kokoro
-                tts_resp = client.post(
-                    f"{TTS_BASE_URL}/audio/speech",
-                    json={
-                        "model": "kokoro",
-                        "input": scene.narration,
-                        "voice": "af_heart",
-                        "response_format": "mp3",
-                        "speed": 1.12,
-                    },
-                )
-                tts_resp.raise_for_status()
-
-                raw_mp3 = tmp_dir / f"scene_{idx}.mp3"
-                raw_mp3.write_bytes(tts_resp.content)
-
-                seg = trim_silence(AudioSegment.from_mp3(raw_mp3))
-                pause = AudioSegment.silent(duration=120)
-                seg_with_pause = seg + pause
-                full_narration += seg_with_pause
-
-                # 2. Corta (em ponto aleatório) e padroniza o clipe para 1080x1920 30fps.
-                #    Conta em quadros acumulados para o vídeo não desalinhar da narração.
-                frames_total = round(len(full_narration) / 1000.0 * FPS)
-                frames = frames_total - frames_done
-                frames_done = frames_total
-                src_clip = pick_clip(scene.tag, used_clips)
-                slack = clip_duration(src_clip) - frames / FPS - 0.5
-                if slack > 0:
-                    source = ["-ss", f"{random.uniform(0, slack):.3f}", "-i", str(src_clip)]
-                else:
-                    source = ["-stream_loop", "-1", "-i", str(src_clip)]
-                cut_clip = tmp_dir / f"clip_{idx}.mp4"
-                run_ffmpeg([
-                    "ffmpeg", "-y", *source,
-                    "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=30,format=yuv420p",
-                    "-frames:v", str(frames),
-                    "-an",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                    str(cut_clip),
-                ])
-                clip_entries.append(f"file '{cut_clip}'\n")
-
-        if not clip_entries:
-            raise RuntimeError("Nenhuma cena válida foi gerada pela LLM.")
-
-        # 3. Salva narração completa e gera legendas .ass
+        # 2. Narração: define a duração de cada cena, em quadros acumulados para não desalinhar
+        with httpx.Client(timeout=120) as client:
+            segs = [speak(client, s["narration"], tmp_dir / f"fala_{i}.mp3") for i, s in enumerate(shots)]
+        segs, pause, keep = fit_duration(segs, tmp_dir)
+        shots, segs = [shots[i] for i in keep], [segs[i] for i in keep]
+        lines = [s["narration"] for s in shots]
+        narration = AudioSegment.empty()
+        windows, frames, frames_done = [], [], 0
+        for seg in segs:
+            start = len(narration) / 1000.0
+            windows.append((start, start + len(seg) / 1000.0))
+            narration += seg + AudioSegment.silent(duration=pause)
+            total = round(len(narration) / 1000.0 * FPS)
+            frames.append(total - frames_done)
+            frames_done = total
+        seconds = frames_done / FPS
+        send_script(req.chat_id, script, lines, seconds)
+        narration = narration.apply_gain(-17.5 - narration.dBFS)  # voz sempre no mesmo volume
         narration_path = tmp_dir / "narration.mp3"
-        full_narration.export(narration_path, format="mp3")
+        narration.export(narration_path, format="mp3")
 
+        # 3. Legenda com o texto do roteiro
         ass_path = tmp_dir / "subs.ass"
-        build_ass_subtitles(narration_path, ass_path)
+        write_ass(time_words(lines, windows, listen(narration_path)), ass_path)
 
-        # 4. Concatena clipes
-        clip_list_file.write_text("".join(clip_entries), encoding="utf-8")
+        # 4. Animação 3D das cenas
+        specs = [
+            {**shot, "seed": f"{idx}-{shot['narration']}", "placeSeed": "v1", "duration": frames[idx] / FPS}
+            for idx, shot in enumerate(shots)
+        ]
+        print(f"[worker] Animando {len(specs)} cenas ({frames_done / FPS:.0f} s de vídeo)...")
+        began, told = time.monotonic(), []
+
+        def progress(done: int, total: int):
+            print(f"[worker] Animação: {done * 100 // total}%")
+            spent = time.monotonic() - began
+            if not told and done / total >= .1:   # um aviso só, quando já dá para estimar
+                told.append(True)
+                left = spent / done * (total - done)
+                if left > 90:
+                    notify(req.chat_id, f"Animando. Faltam uns {round(left / 60) or 1} min.")
+
+        clips = animate(specs, frames, FPS, tmp_dir, progress)
+        clip_list = tmp_dir / "clips.txt"
+        clip_list.write_text("".join(f"file '{c}'\n" for c in clips), encoding="utf-8")
         concat_video = tmp_dir / "concat.mp4"
-        run_ffmpeg([
-            "ffmpeg", "-y",
-            "-f", "concat", "-safe", "0",
-            "-i", str(clip_list_file),
-            "-c", "copy",
-            str(concat_video),
-        ])
+        run_ffmpeg(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(clip_list), "-c", "copy", str(concat_video)])
 
         # 5. Render final (vídeo + legenda + narração + música de fundo)
-        music_path = pick_music(req.music)
+        music_path = pick_music()
+        subs = f"ass={ass_path}:fontsdir={FONTS_DIR}"
         if music_path:
             run_ffmpeg([
                 "ffmpeg", "-y",
@@ -366,9 +416,9 @@ def process_video(req: RenderRequest):
                 "-i", str(narration_path),
                 "-stream_loop", "-1", "-i", str(music_path),
                 "-filter_complex",
-                f"[0:v]ass={ass_path}[v];[2:a]volume=0.14[bgm];[1:a][bgm]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=false[a]",
+                f"[0:v]{subs}[v];[2:a]volume=0.14[bgm];[1:a][bgm]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=false[a]",
                 "-map", "[v]", "-map", "[a]",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
                 "-c:a", "aac", "-b:a", "128k",
                 "-movflags", "+faststart",
                 str(output_file),
@@ -378,20 +428,23 @@ def process_video(req: RenderRequest):
                 "ffmpeg", "-y",
                 "-i", str(concat_video),
                 "-i", str(narration_path),
-                "-vf", f"ass={ass_path}",
+                "-vf", subs,
                 "-map", "0:v", "-map", "1:a",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
                 "-c:a", "aac", "-b:a", "128k",
                 "-movflags", "+faststart",
                 str(output_file),
             ])
 
         # 6. Avisa o n8n que o vídeo ficou pronto
-        print(f"[worker] Vídeo pronto: {output_file.name}")
+        to_send = telegram_copy(output_file, seconds, tmp_dir)
+        print(f"[worker] Vídeo pronto: {output_file.name} ({clock(seconds)})")
+        if to_send != output_file:
+            notify(req.chat_id, f"Vai chegar uma cópia menor por causa do limite do Telegram. O vídeo em Full HD está em shared/output/{output_file.name}")
         try:
             httpx.post(
                 req.callback_url,
-                json={"chat_id": req.chat_id, "file_path": str(output_file)},
+                json={"chat_id": req.chat_id, "file_path": str(to_send)},
                 timeout=30,
             ).raise_for_status()
         except Exception as e:

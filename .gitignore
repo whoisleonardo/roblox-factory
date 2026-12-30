@@ -3,9 +3,7 @@
 
 # Mídia e arquivos gerados
 shared/assets/*.*
-shared/assets/clips/**
-!shared/assets/clips/*/
-!shared/assets/clips/*/.gitkeep
+shared/assets/clips/
 shared/assets/music/*
 !shared/assets/music/.gitkeep
 !shared/assets/music/trilha-original.mp3
