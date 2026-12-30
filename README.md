@@ -53,8 +53,8 @@ A história pode ir em mensagem ou em arquivo **.pdf**, **.md** ou **.txt** (at�
 |---|---|
 | Menos de 60 palavras | É tratado como ideia: o modelo inventa a história |
 | 60 a 230 palavras | É ampliado com detalhes para passar de 1 minuto, sem mudar os acontecimentos |
-| 230 a cerca de 900 palavras | É seguido trecho por trecho, na mesma ordem |
-| Mais que isso | É condensado nos acontecimentos principais, até o limite de 5 minutos |
+| 230 a cerca de 1.000 palavras | É seguido trecho por trecho, na mesma ordem, em um vídeo ou em partes |
+| Mais que isso | É condensado nos acontecimentos principais para caber no número máximo de partes |
 
 O limite é de 40 mil palavras por arquivo. PDF escaneado (foto da página) não funciona, porque não tem texto.
 
@@ -90,9 +90,19 @@ O que não estiver na lista é ignorado. Quem não for descrito ganha um visual 
 
 Antes de animar, o bot mostra a duração, o visual de cada personagem e o roteiro completo.
 
-### Vídeos longos
+### Partes
 
-O bot avisa quanto falta. O Telegram só aceita até 50 MB de um bot, então vídeos longos chegam lá mais comprimidos. **Para postar, use sempre o original em `shared/output/`.**
+Cada vídeo tem de 1 a 2 minutos. Se a história passar disso, ela sai em partes:
+
+- O corte cai de preferência no fim de um trecho, onde a história para em um gancho.
+- Cada parte termina chamando a próxima e mostra "PARTE 1 DE 3" no começo.
+- As partes chegam no Telegram uma a uma, assim que ficam prontas.
+
+O padrão é no máximo 3 partes, cerca de 5 minutos no total. Para contar histórias mais longas com mais detalhes, aumente o `MAX_PARTS`.
+
+### Qualidade no Telegram
+
+O Telegram só aceita até 50 MB de um bot, então vai uma cópia em Full HD mais comprimida. **Para postar, use sempre o original em `shared/output/`.**
 
 ## Como o roteiro é escrito
 
@@ -108,6 +118,7 @@ O bot avisa quanto falta. O Telegram só aceita até 50 MB de um bot, então ví
 |---|---|
 | `TTS_VOICE_PT` e `TTS_VOICE_EN` | Outras vozes do Kokoro para cada idioma |
 | `OLLAMA_MODEL` | Modelo que escreve o roteiro |
+| `MAX_PARTS` | Máximo de partes por história (padrão 3, até 10) |
 | `ANIM_WIDTH` e `ANIM_WORKERS` | Só com o estúdio fechado: largura do vídeo e cenas ao mesmo tempo no processador |
 
 Depois de mudar, rode `docker compose up -d`.

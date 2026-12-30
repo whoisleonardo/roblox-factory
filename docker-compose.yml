@@ -74,6 +74,7 @@ services:
       - OLLAMA_URL=http://ollama:11434
       - TTS_VOICE_PT=${TTS_VOICE_PT:-}
       - TTS_VOICE_EN=${TTS_VOICE_EN:-}
+      - MAX_PARTS=${MAX_PARTS:-3}
       - ANIM_WIDTH=${ANIM_WIDTH:-1080}
       - ANIM_WORKERS=${ANIM_WORKERS:-}
       - SHARED_DIR=/shared

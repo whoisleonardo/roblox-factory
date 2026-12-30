@@ -22,7 +22,8 @@ from animador import animate, board, router as studio_router
 from aparencia import split_text, summary
 from documento import EXTENSIONS, MAX_BYTES, DocumentError, read_document
 from legenda import time_words, write_ass
-from roteiro import MAX_SECONDS, MIN_SECONDS, write_script
+from partes import label, split_parts, teaser
+from roteiro import MAX_PARTS, MAX_SECONDS, MIN_SECONDS, write_script
 
 TTS_BASE_URL = os.getenv("TTS_BASE_URL", "http://kokoro-tts:8880/v1")
 SHARED_DIR = Path(os.getenv("SHARED_DIR", "/shared"))
@@ -51,7 +52,7 @@ OWNER_FILE = SHARED_DIR / "bot_owner.txt"
 FPS = 30
 HELP_TEXT = (
     "Bot pronto! Mande a história em mensagem ou em arquivo .pdf, .md ou .txt. "
-    "O vídeo segue o seu texto e dura de 1 a 5 minutos, conforme a história. "
+    "O vídeo segue o seu texto e dura de 1 a 2 minutos. História maior sai em partes. "
     "Se mandar só uma ideia curta, eu invento o resto. "
     "Depois de receber, eu pergunto se o vídeo é em português ou inglês.\n\n"
     "Para escolher o visual dos personagens, comece assim:\n\n"
@@ -333,8 +334,11 @@ def listen(audio_path: Path, lang: str) -> list[tuple[float, float, str]]:
         return []
 
 
-def run_ffmpeg(cmd: list[str]):
-    proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+def run_ffmpeg(cmd: list[str], timeout: float | None = None):
+    try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("FFmpeg travou e foi interrompido")
     if proc.returncode != 0:
         tail = proc.stderr.decode("utf-8", "replace").strip()[-600:]
         raise RuntimeError(f"FFmpeg falhou: {tail}")
@@ -359,14 +363,17 @@ def change_tempo(seg: AudioSegment, factor: float, folder: Path) -> AudioSegment
 
 
 def fit_duration(segs: list[AudioSegment], ends: list[bool], folder: Path) -> tuple[list[AudioSegment], list[int], list[int]]:
-    """Encaixa a narração entre 1 e 5 minutos. Devolve falas, pausa depois de cada uma (ms) e índices que ficam."""
+    """Encaixa a narração inteira entre 1 minuto e o total das partes. Devolve falas, pausas (ms) e índices que ficam."""
     keep, pauses = list(range(len(segs))), [420 if e else PAUSE_MS for e in ends]
     total = lambda: sum(len(segs[i]) + pauses[i] for i in keep) / 1000
-    if total() > MAX_SECONDS:
-        factor = min(1.18, total() / MAX_SECONDS * 1.005)
+    most = MAX_SECONDS if MAX_PARTS == 1 else (MAX_SECONDS - 10) * MAX_PARTS   # 10 s: chamada da próxima parte e sobra do corte
+    if MAX_SECONDS < total() <= MAX_SECONDS * 1.07:   # passou por pouco: melhor falar um tico mais rápido que dividir
+        most = MAX_SECONDS
+    if total() > most:
+        factor = min(1.15, total() / most * 1.005)
         segs = [change_tempo(s, factor, folder) for s in segs]
-        while total() > MAX_SECONDS and len(keep) > 3:   # raro: tira falas do miolo, espaçadas
-            excess = max(1, round((total() - MAX_SECONDS) / (total() / len(keep))))
+        while total() > most and len(keep) > 3:       # raro: tira falas do miolo, espaçadas
+            excess = max(1, round((total() - most) / (total() / len(keep))))
             step = (len(keep) - 2) / excess
             drop = {keep[1 + int(k * step + step / 2)] for k in range(excess)}
             keep = [i for i in keep if i not in drop]
@@ -386,9 +393,17 @@ def telegram_copy(master: Path, seconds: float, folder: Path) -> Path:
         return master
     out = master.with_name(master.stem + "_telegram.mp4")
     kbps = int(TELEGRAM_LIMIT * 8 / seconds / 1000 * .97) - 128   # continua em Full HD
-    video = ["-i", str(master), "-c:v", "libx264", "-preset", "medium", "-b:v", f"{kbps}k", "-passlogfile", str(folder / "x264")]
-    run_ffmpeg(["ffmpeg", "-y", *video, "-pass", "1", "-an", "-f", "null", os.devnull])
-    run_ffmpeg(["ffmpeg", "-y", *video, "-pass", "2", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)])
+    # passthrough e mesmo formato nas duas passadas: contagem de quadros igual, senão o x264 trava
+    video = ["-i", str(master), "-fps_mode", "passthrough", "-c:v", "libx264", "-preset", "slow", "-tune", "animation", "-b:v", f"{kbps}k", "-passlogfile", str(folder / "x264")]
+    audio = ["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)]
+    try:
+        limit = 120 + seconds * 12
+        run_ffmpeg(["ffmpeg", "-y", *video, "-pass", "1", "-an", "-f", "mp4", str(folder / "passada1.mp4")], limit)
+        run_ffmpeg(["ffmpeg", "-y", *video, "-pass", "2", *audio], limit)
+    except RuntimeError as e:            # uma passada só, com teto de taxa
+        print(f"[worker] Compressão em duas passadas falhou, usando uma: {str(e)[-150:]}")
+        run_ffmpeg(["ffmpeg", "-y", "-i", str(master), "-c:v", "libx264", "-preset", "medium", "-b:v", f"{int(kbps * .93)}k",
+                    "-maxrate", f"{int(kbps * 1.4)}k", "-bufsize", f"{kbps * 3}k", *audio])
     return out
 
 
@@ -401,15 +416,21 @@ def clock(seconds: float) -> str:
     return f"{int(seconds) // 60}min{int(seconds) % 60:02d}s"
 
 
-def send_script(chat_id: int, script: dict, units: list[dict], scenes: int, seconds: float, model: str):
+def send_script(chat_id: int, script: dict, videos: list[dict], model: str):
     """Mostra o roteiro e o visual dos personagens antes da parte demorada."""
-    msg = [f"Roteiro pronto: {scenes} cenas, {clock(seconds)} de vídeo. Começando a animação."]
+    seconds = sum(v["seconds"] for v in videos)
+    scenes = sum(len(v["shots"]) for v in videos)
+    if len(videos) == 1:
+        msg = [f"Roteiro pronto: {scenes} cenas, {clock(seconds)} de vídeo. Começando a animação."]
+    else:
+        msg = [f"Roteiro pronto: {scenes} cenas em {len(videos)} partes ({', '.join(clock(v['seconds']) for v in videos)}). Mando cada parte assim que ficar pronta."]
     if script["grown"] == "idea":
         msg.append("Era uma ideia curta, então inventei a história.")
     elif script["grown"] == "expanded":
         msg.append("Seu texto era curto para 1 minuto, então ampliei com detalhes, sem mudar os acontecimentos.")
     if script["condensed"]:
-        msg.append("O texto é longo para 5 minutos, então fiquei com os acontecimentos principais.")
+        msg.append(f"O texto é longo para {MAX_PARTS} {'parte' if MAX_PARTS == 1 else 'partes'}, então fiquei com os acontecimentos principais. "
+                   "Para caber mais, aumente o MAX_PARTS no .env.")
     if seconds < 60:
         msg.append("Atenção: mesmo ampliando, ficou com menos de 1 minuto. Mande mais detalhes da história para render mais.")
     if model.startswith("qwen2.5"):
@@ -420,123 +441,164 @@ def send_script(chat_id: int, script: dict, units: list[dict], scenes: int, seco
     mark = lambda c: "" if c.get("described") else " (visual escolhido por mim)"
     msg.append("\nPersonagens:\n" + "\n".join(f"- {summary(c)}{mark(c)}" for c in script["cast"]))
     notify(chat_id, "\n".join(msg))
-    send_text_file(chat_id, "roteiro.txt", "".join(u["text"] + ("\n\n" if u["end"] else " ") for u in units), "Roteiro completo")
+    text = "\n\n".join(
+        (f"PARTE {k}\n\n" if len(videos) > 1 else "") + "".join(u["text"] + ("\n\n" if u["end"] else " ") for u in v["units"]).strip()
+        for k, v in enumerate(videos, 1))
+    send_text_file(chat_id, "roteiro.txt", text + "\n", "Roteiro completo")
+
+
+def plan_videos(script: dict, lang: str, folder: Path) -> list[dict]:
+    """Narra a história e a divide em vídeos de até 2 minutos, cada um com falas, cenas e tempos."""
+    units = script["units"]
+    with httpx.Client(timeout=120) as client:
+        segs = [speak(client, u["text"], lang, folder / f"fala_{i}.mp3") for i, u in enumerate(units)]
+        segs, pauses, keep = fit_duration(segs, [u["end"] for u in units], folder)
+        items = [{"unit": units[i], "seg": segs[i], "pause": pauses[i], "shots": [x for x in script["shots"] if x["unit"] == i]} for i in keep]
+        story, closing = items[:-1], items[-1]          # a última fala é o "segue para mais histórias"
+        size = lambda x: (len(x["seg"]) + x["pause"]) / 1000
+        cuts = split_parts([size(x) for x in story], [x["unit"]["end"] for x in story], MAX_SECONDS, max(3.2, size(closing)), MIN_SECONDS)
+        videos = []
+        for k, (a, b) in enumerate(cuts, 1):
+            part = story[a:b]
+            if k == len(cuts):
+                part.append(closing)
+            else:
+                line = teaser(lang, k + 1)
+                shot = {**part[-1]["shots"][-1], "narration": line, "camera": "closeup", "action": "talk", "prop": "none"}
+                part.append({"unit": {"text": line, "end": True}, "seg": speak(client, line, lang, folder / f"chamada_{k}.mp3"), "pause": 420, "shots": [shot]})
+            videos.append(part)
+    return [time_video(part) for part in videos]
+
+
+def time_video(items: list[dict]) -> dict:
+    """Monta a narração de um vídeo e calcula o tempo de cada cena, em quadros acumulados para não desalinhar."""
+    narration = AudioSegment.empty()
+    shots, windows, frames, frames_done = [], [], [], 0
+    for x in items:
+        start, spoken = len(narration) / 1000.0, len(x["seg"]) / 1000.0
+        narration += x["seg"] + AudioSegment.silent(duration=x["pause"])
+        weights = [len(sh["narration"]) + 4 for sh in x["shots"]]
+        for k, sh in enumerate(x["shots"]):
+            a = start + spoken * sum(weights[:k]) / sum(weights)
+            b = start + spoken * sum(weights[:k + 1]) / sum(weights)
+            shots.append(sh)
+            windows.append((a, b))
+            total = round((b if k < len(weights) - 1 else len(narration) / 1000.0) * FPS)
+            frames.append(total - frames_done)
+            frames_done = total
+    narration = narration.apply_gain(-17.5 - narration.dBFS)  # voz sempre no mesmo volume
+    return {"units": [x["unit"] for x in items], "shots": shots, "windows": windows, "frames": frames, "narration": narration, "seconds": frames_done / FPS}
+
+
+def produce_video(chat_id: int, video: dict, lang: str, name: str, place_seed: str, tag: str, folder: Path) -> Path:
+    """Desenha um vídeo e grava em shared/output em Full HD."""
+    folder.mkdir()
+    output_file = OUTPUT_DIR / f"{name}.mp4"
+    shots, frames = video["shots"], video["frames"]
+    narration_path = folder / "narration.mp3"
+    video["narration"].export(narration_path, format="mp3")
+
+    # 1. Legenda com o texto do roteiro
+    ass_path = folder / "subs.ass"
+    write_ass(time_words([x["narration"] for x in shots], video["windows"], listen(narration_path, lang)), ass_path, tag)
+
+    # 2. Animação 3D das cenas
+    specs = [
+        {**shot, "seed": f"{idx}-{shot['narration']}", "placeSeed": place_seed, "duration": frames[idx] / FPS}
+        for idx, shot in enumerate(shots)
+    ]
+    print(f"[worker] {tag or 'Vídeo único'}: animando {len(specs)} cenas ({video['seconds']:.0f} s de vídeo)...")
+    began, told = time.monotonic(), []
+
+    def progress(done: int, total: int):
+        print(f"[worker] Animação: {done * 100 // total}%")
+        spent = time.monotonic() - began
+        if not told and done / total >= .1:   # um aviso só por vídeo, quando já dá para estimar
+            told.append(True)
+            left = spent / done * (total - done)
+            if left > 90:
+                notify(chat_id, f"{'Animando' if not tag else 'Animando a ' + tag.lower()}. Faltam uns {round(left / 60) or 1} min.")
+
+    # 3. Junta as cenas
+    clips = animate(specs, frames, FPS, folder, progress)
+    clip_list = folder / "clips.txt"
+    clip_list.write_text("".join(f"file '{c}'\n" for c in clips), encoding="utf-8")
+    concat_video = folder / "concat.mp4"
+    run_ffmpeg(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(clip_list), "-c", "copy", str(concat_video)])
+
+    # 4. Junta vídeo, legenda, narração e música:
+    music_path = pick_music()
+    subs = f"ass={ass_path}:fontsdir={FONTS_DIR}"
+    if music_path:
+        run_ffmpeg([
+            "ffmpeg", "-y",
+            "-i", str(concat_video),
+            "-i", str(narration_path),
+            "-stream_loop", "-1", "-i", str(music_path),
+            "-filter_complex",
+            f"[0:v]{subs}[v];[2:a]volume=0.14[bgm];[1:a][bgm]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=false[a]",
+            "-map", "[v]", "-map", "[a]",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart",
+            str(output_file),
+        ])
+    else:
+        run_ffmpeg([
+            "ffmpeg", "-y",
+            "-i", str(concat_video),
+            "-i", str(narration_path),
+            "-vf", subs,
+            "-map", "0:v", "-map", "1:a",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart",
+            str(output_file),
+        ])
+
+    return output_file
+
+
+def deliver(req: RenderRequest, output_file: Path, seconds: float, tag: str, folder: Path):
+    """Entrega o vídeo ao n8n, que envia no Telegram."""
+    to_send = telegram_copy(output_file, seconds, folder)
+    print(f"[worker] Vídeo pronto: {output_file.name} ({clock(seconds)})")
+    lines = [f"{tag.capitalize()} pronta."] if tag else []
+    if to_send != output_file:
+        lines.append(f"O original, sem a compressão do Telegram, está em shared/output/{output_file.name}")
+    if lines:
+        notify(req.chat_id, " ".join(lines))
+    try:
+        httpx.post(
+            req.callback_url,
+            json={"chat_id": req.chat_id, "file_path": str(to_send)},
+            timeout=30,
+        ).raise_for_status()
+    except Exception as e:
+        print(f"[worker] Callback do n8n falhou: {e}")
+        notify(req.chat_id, f"O vídeo ficou pronto, mas o n8n não respondeu. Pegue em shared/output/{output_file.name}")
 
 
 def make_video(req: RenderRequest):
     job_id = uuid.uuid4().hex[:10]
     tmp_dir = Path(tempfile.mkdtemp(prefix=f"roblox_{job_id}_"))
-    output_file = OUTPUT_DIR / f"video_{job_id}.mp4"
-
+    where = ""
     try:
-        # 1. Roteiro: o texto vira cenas, trecho por trecho
-        script = write_script(
-            req.text, req.model or OLLAMA_MODEL, OLLAMA_URL, req.lang, log=lambda m: print(f"[roteiro] {m}"))
-        units = script["units"]
-
-        # 2. Narração: a voz lê frases inteiras; cada frase pode render mais de uma cena
-        with httpx.Client(timeout=120) as client:
-            segs = [speak(client, u["text"], req.lang, tmp_dir / f"fala_{i}.mp3") for i, u in enumerate(units)]
-        segs, pauses, keep = fit_duration(segs, [u["end"] for u in units], tmp_dir)
-        narration = AudioSegment.empty()
-        shots, windows, frames, frames_done = [], [], [], 0
-        for i in keep:
-            parts = [x for x in script["shots"] if x["unit"] == i]
-            start, spoken = len(narration) / 1000.0, len(segs[i]) / 1000.0
-            narration += segs[i] + AudioSegment.silent(duration=pauses[i])
-            weights = [len(x["narration"]) + 4 for x in parts]
-            for k, x in enumerate(parts):
-                a = start + spoken * sum(weights[:k]) / sum(weights)
-                b = start + spoken * sum(weights[:k + 1]) / sum(weights)
-                shots.append(x)
-                windows.append((a, b))
-                total = round((b if k < len(parts) - 1 else len(narration) / 1000.0) * FPS)
-                frames.append(total - frames_done)
-                frames_done = total
-        lines = [x["narration"] for x in shots]
-        seconds = frames_done / FPS
-        send_script(req.chat_id, script, [units[i] for i in keep], len(shots), seconds, req.model or OLLAMA_MODEL)
-        narration = narration.apply_gain(-17.5 - narration.dBFS)  # voz sempre no mesmo volume
-        narration_path = tmp_dir / "narration.mp3"
-        narration.export(narration_path, format="mp3")
-
-        # 3. Legenda com o texto do roteiro
-        ass_path = tmp_dir / "subs.ass"
-        write_ass(time_words(lines, windows, listen(narration_path, req.lang)), ass_path)
-
-        # 4. Animação 3D das cenas
-        specs = [
-            {**shot, "seed": f"{idx}-{shot['narration']}", "placeSeed": job_id, "duration": frames[idx] / FPS}
-            for idx, shot in enumerate(shots)
-        ]
-        print(f"[worker] Animando {len(specs)} cenas ({frames_done / FPS:.0f} s de vídeo)...")
-        began, told = time.monotonic(), []
-
-        def progress(done: int, total: int):
-            print(f"[worker] Animação: {done * 100 // total}%")
-            spent = time.monotonic() - began
-            if not told and done / total >= .1:   # um aviso só, quando já dá para estimar
-                told.append(True)
-                left = spent / done * (total - done)
-                if left > 90:
-                    notify(req.chat_id, f"Animando. Faltam uns {round(left / 60) or 1} min.")
-
-        clips = animate(specs, frames, FPS, tmp_dir, progress)
-        clip_list = tmp_dir / "clips.txt"
-        clip_list.write_text("".join(f"file '{c}'\n" for c in clips), encoding="utf-8")
-        concat_video = tmp_dir / "concat.mp4"
-        run_ffmpeg(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(clip_list), "-c", "copy", str(concat_video)])
-
-        # 5. Render final (vídeo + legenda + narração + música de fundo)
-        music_path = pick_music()
-        subs = f"ass={ass_path}:fontsdir={FONTS_DIR}"
-        if music_path:
-            run_ffmpeg([
-                "ffmpeg", "-y",
-                "-i", str(concat_video),
-                "-i", str(narration_path),
-                "-stream_loop", "-1", "-i", str(music_path),
-                "-filter_complex",
-                f"[0:v]{subs}[v];[2:a]volume=0.14[bgm];[1:a][bgm]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=false[a]",
-                "-map", "[v]", "-map", "[a]",
-                "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-                "-c:a", "aac", "-b:a", "192k",
-                "-movflags", "+faststart",
-                str(output_file),
-            ])
-        else:
-            run_ffmpeg([
-                "ffmpeg", "-y",
-                "-i", str(concat_video),
-                "-i", str(narration_path),
-                "-vf", subs,
-                "-map", "0:v", "-map", "1:a",
-                "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-                "-c:a", "aac", "-b:a", "192k",
-                "-movflags", "+faststart",
-                str(output_file),
-            ])
-
-        # 6. Avisa o n8n que o vídeo ficou pronto
-        to_send = telegram_copy(output_file, seconds, tmp_dir)
-        print(f"[worker] Vídeo pronto: {output_file.name} ({clock(seconds)})")
-        if to_send != output_file:
-            notify(req.chat_id, f"No Telegram vai uma cópia mais comprimida, por causa do limite de 50 MB. Para postar, use o original: shared/output/{output_file.name}")
-        try:
-            httpx.post(
-                req.callback_url,
-                json={"chat_id": req.chat_id, "file_path": str(to_send)},
-                timeout=30,
-            ).raise_for_status()
-        except Exception as e:
-            print(f"[worker] Callback do n8n falhou: {e}")
-            notify(
-                req.chat_id,
-                f"O vídeo ficou pronto, mas o n8n não respondeu. Pegue em shared/output/{output_file.name}",
-            )
+        model = req.model or OLLAMA_MODEL
+        script = write_script(req.text, model, OLLAMA_URL, req.lang, log=lambda m: print(f"[roteiro] {m}"))
+        videos = plan_videos(script, req.lang, tmp_dir)
+        send_script(req.chat_id, script, videos, model)
+        for k, video in enumerate(videos, 1):
+            many = len(videos) > 1
+            where = f" (parte {k} de {len(videos)})" if many else ""
+            folder = tmp_dir / f"parte_{k}"
+            name = f"video_{job_id}" + (f"_parte{k}" if many else "")
+            output_file = produce_video(req.chat_id, video, req.lang, name, job_id, label(req.lang, k, len(videos)) if many else "", folder)
+            deliver(req, output_file, video["seconds"], f"parte {k} de {len(videos)}" if many else "", folder)
+            shutil.rmtree(folder, ignore_errors=True)
     except Exception as e:
-        print(f"[worker] Erro no job {job_id}: {e}")
-        notify(req.chat_id, f"Erro ao renderizar vídeo: {e}")
+        print(f"[worker] Erro no job {job_id}{where}: {e}")
+        notify(req.chat_id, f"Erro ao fazer o vídeo{where}: {e}")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 

@@ -55,7 +55,7 @@ def fmt(seconds: float) -> str:
     return f"{cs // 360000}:{cs // 6000 % 60:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
 
 
-def write_ass(words, path: Path):
+def write_ass(words, path: Path, tag: str = ""):
     groups, cur = [], []
     for w in words:
         size = sum(len(x[3]) + 1 for x in cur) + len(w[3])
@@ -66,6 +66,8 @@ def write_ass(words, path: Path):
     if cur:
         groups.append(cur)
     out = [HEADER]
+    if tag:                              # "PARTE 1 DE 3", no alto, nos primeiros segundos
+        out.append(f"Dialogue: 1,{fmt(0)},{fmt(3.5)},TikTok,,0,0,0,,{{\\pos(540,330)\\fs76\\c&H29D5FF&\\fad(150,350)}}{tag}\n")
     for g in groups:
         texts = [re.sub(r"[{}\\]", "", w[3]).strip('"“”‘’.,;:').upper() for w in g]
         width = len(" ".join(texts))

@@ -1,6 +1,7 @@
 """Conta a história em texto corrido, revisa e só então divide em cenas."""
 import json
 import math
+import os
 import re
 from difflib import SequenceMatcher
 from typing import Callable
@@ -27,9 +28,10 @@ LANGS = {   # wps = palavras por segundo da narração, medido com a voz padrão
     "en": {"name": "English", "end": "Follow for more stories like this.", "wps": 3.6},
     "pt": {"name": "Brazilian Portuguese", "end": "Segue para mais histórias como essa.", "wps": 3.4},
 }
-MIN_SECONDS = 61            # o vídeo final nunca fica abaixo disso (ver encaixe de duração em main.py)
-MAX_SECONDS = 298
-PLAN_SECONDS = (85, 275)    # faixa que o roteiro mira, com folga dos dois lados
+MIN_SECONDS = 61            # nenhum vídeo fica abaixo disso (ver encaixe de duração em main.py)
+MAX_SECONDS = 118           # limite de cada vídeo: 2 minutos, com folga
+MAX_PARTS = max(1, min(10, int(os.getenv("MAX_PARTS") or 3)))   # história maior sai em partes
+PLAN_SECONDS = (85, 100 * MAX_PARTS)    # faixa que o roteiro mira, somando as partes
 IDEA_WORDS = 60             # abaixo disso é só uma ideia: o modelo escreve a história antes
 FULL_WORDS = 230            # entre os dois, o texto é ampliado para passar de 1 minuto
 MAX_STORY_WORDS = 40000
