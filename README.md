@@ -1,6 +1,6 @@
 # Roblox TikTok Factory (100% local)
 
-Você manda uma história no Telegram e recebe um vídeo vertical animado: bonecos 3D em bloco, cenários, efeitos, narração, legenda e música. Tudo roda no seu PC.
+Você manda uma história no Telegram e recebe um vídeo vertical animado: bonecos 3D estilo massinha (cabeção, olhos grandes), cenários, efeitos, narração, legenda e música. Tudo roda no seu PC.
 
 **Telegram -> n8n -> roteiro (Gemma 4 no Ollama) -> voz (Kokoro) -> animação 3D (Three.js) -> legenda (Whisper) -> FFmpeg -> Telegram**
 
@@ -155,4 +155,4 @@ Os vídeos também ficam em `shared/output/`. As portas só abrem neste computad
 
 ## Licenças de terceiros
 
-Three.js (MIT) e fonte Montserrat (SIL OFL), com os textos em `worker/animator/vendor/` e `worker/fonts/`.
+Three.js (MIT) e fonte Nunito (SIL OFL), com os textos em `worker/animator/vendor/` e `worker/fonts/`.

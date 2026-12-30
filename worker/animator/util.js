@@ -12,7 +12,7 @@ export function mesh(geo, m, x = 0, y = 0, z = 0, parent, shadow = true) {
 // caixa com cantos arredondados
 export function rbox(w, h, d, r = .12, s = 3) {
   r = Math.min(r, w / 2, h / 2, d / 2);
-  const g = new THREE.BoxGeometry(w, h, d, s * 2, s * 2, s * 2), p = g.attributes.position, nn = g.attributes.normal;
+  const g = new THREE.BoxGeometry(w, h, d, s * 2, s * 2, s * 2), p = g.attributes.position, nn = g.attributes.normal, uv = g.attributes.uv;
   const v = new THREE.Vector3(), c = new THREE.Vector3(), n = new THREE.Vector3();
   const snap = (a, half) => { // concentra a malha nos cantos
     const u = a / half, k = Math.round((u + 1) * s); const i = Math.min(k, 2 * s - k);
@@ -20,6 +20,8 @@ export function rbox(w, h, d, r = .12, s = 3) {
   };
   for (let i = 0; i < p.count; i++) {
     v.set(snap(p.getX(i), w / 2), snap(p.getY(i), h / 2), snap(p.getZ(i), d / 2));
+    const nx = nn.getX(i), ny = nn.getY(i), nz = nn.getZ(i), X = v.x / w, Y = v.y / h, Z = v.z / d; // textura sem distorcer nos cantos
+    uv.setXY(i, .5 + (nx ? -nx * Z : nz ? nz * X : X), .5 + (ny ? -ny * Z : Y));
     c.set(clamp(v.x, -w / 2 + r, w / 2 - r), clamp(v.y, -h / 2 + r, h / 2 - r), clamp(v.z, -d / 2 + r, d / 2 - r));
     n.copy(v).sub(c);
     if (n.lengthSq() > 1e-9) { n.normalize(); v.copy(c).addScaledVector(n, r); nn.setXYZ(i, n.x, n.y, n.z); }

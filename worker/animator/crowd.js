@@ -18,8 +18,8 @@ const WEAR = {
 function person(kind, r, i) {
   if (kind === 'animals') return new Beast({ name: 'bicho' + i, outfit: pick(r, ['brown', 'gray', 'orange', 'white']) });
   const w = WEAR[kind](r), gender = w.gender || (w.outfitStyle === 'dress' ? 'female' : w.outfitStyle === 'suit' ? 'male' : r() < .5 ? 'female' : 'male');
-  const h = new Human({ name: 'figurante' + i + r().toFixed(4), kind: 'human', skin: pick(r, SKIN), hairColor: pick(r, HAIR), hairStyle: pick(r, CUT[gender]), eyes: 'brown', height: pick(r, ['short', 'average', 'tall', 'average']), accessories: [], ...w, gender });
-  h.lite = true; return h;
+  const h = new Human({ name: 'figurante' + i + r().toFixed(4), kind: 'human', skin: pick(r, SKIN), hairColor: pick(r, HAIR), hairStyle: pick(r, CUT[gender]), eyes: 'brown', height: pick(r, ['short', 'average', 'tall', 'average']), accessories: [], ...w, gender }, true);
+  return h;
 }
 
 export class Crowd {
@@ -33,10 +33,10 @@ export class Crowd {
     let n = Math.max(named ? 6 : 0, env.few ?? 4); if (['cheer', 'panic', 'fight', 'march'].includes(mood)) n = Math.max(n, 8);
     n = Math.min(n, HIGH ? 12 : 6); if (kind === 'animals') n = Math.min(n, 3);
     const seats = mood === 'life' || mood === 'watch' ? (env.seats || []).slice() : [], bigs = actors.filter(a => a.kind === 'dragon');
-    const taken = actors.map(a => [a.home.x, a.home.z, a.kind === 'dragon' ? 4.4 : 1.7]);
-    const free = (x, z, m = 1.35) => taken.every(([a, b, q]) => Math.hypot(a - x, b - z) > Math.max(q, m)) && !(env.solid || []).some(o => x > o[0] - .75 && x < o[1] + .75 && z > o[2] - .75 && z < o[3] + .75);
-    const [zn, zf] = env.lane ? [env.lane[1], env.lane[2]] : [-4.4, env.minz ?? -11], xm = env.lane ? 1.7 : Math.min(8.6, (env.bound || 12) - .4);
-    const spot = (m) => { for (let k = 0; k < 60; k++) { const z = lerp(zn, zf, r()), w = Math.min(xm, 2.6 + -z * .62), x = (r() * 2 - 1) * w; if (Math.abs(x) < 1.9 && z > -5.6 && !env.lane) continue; if (free(x, z, m)) { taken.push([x, z, 1.35]); return [x, z]; } } return null; };
+    const taken = actors.map(a => [a.home.x, a.home.z, a.kind === 'dragon' ? 4.4 : 2.5]);
+    const free = (x, z, m = 1.6) => taken.every(([a, b, q]) => Math.hypot(a - x, b - z) > Math.max(q, m)) && !(env.solid || []).some(o => x > o[0] - .75 && x < o[1] + .75 && z > o[2] - .75 && z < o[3] + .75);
+    const [zn, zf] = env.lane ? [env.lane[1], env.lane[2]] : [-4.4, env.minz ?? -13], xm = env.lane ? 1.7 : Math.min(8.6, (env.bound || 12) - .4);
+    const spot = (m) => { for (let k = 0; k < 60; k++) { const z = lerp(zn, zf, r()), w = Math.min(xm, 2.6 + -z * .62), x = (r() * 2 - 1) * w; if (Math.abs(x) < 2.3 && z > -5.6 && !env.lane) continue; if (free(x, z, m)) { taken.push([x, z, 1.6]); return [x, z]; } } return null; };
     const add = (h, x, z, face) => { h.home = new THREE.Vector3(x, 0, z); h.face = face; h.index = 1; scene.add(h.root); this.list.push(h); return h; };
     const still = (h, action, emotion = 'neutral', lead = false) => { h.index = lead ? 0 : 1; this.go.push((t, dur) => h.pose({ t, dur, action, emotion, n: 2 })); };
     // caminha entre dois pontos, virando na ponta
@@ -53,7 +53,7 @@ export class Crowd {
     let left = n - this.list.length, tries = 0;
     while (left > 0 && tries++ < 20) {
       const q = r();
-      if (q < .45 && left > 1) { const s = spot(2.4); if (!s) continue; const a = add(make(), s[0] - .95, s[1], 1.05), b = add(make(), s[0] + .95, s[1], -1.05); still(a, 'talk', pick(r, ['happy', 'neutral', 'smirk']), true); still(b, 'talk', pick(r, ['happy', 'neutral', 'shocked'])); left -= 2; }
+      if (q < .45 && left > 1) { const s = spot(2.4); if (!s) continue; const a = add(make(), s[0] - 1.35, s[1], .85), b = add(make(), s[0] + 1.35, s[1], -.85); still(a, 'talk', pick(r, ['happy', 'neutral', 'smirk']), true); still(b, 'talk', pick(r, ['happy', 'neutral', 'shocked'])); left -= 2; }
       else if (q < .8) { const z = lerp(zn - .8, zf, r()); let x0 = -xm, x1 = xm; if (!env.lane) { const cx = (r() < .5 ? -1 : 1) * xm * .6; if (!free(cx, z)) continue; x0 = x1 = cx; while (x0 > -xm && free(x0 - .5, z, 1)) x0 -= .5; while (x1 < xm && free(x1 + .5, z, 1)) x1 += .5; if (x1 - x0 < 2.5) continue; } const h = add(make(), x0, z, 0); if (h.kind !== 'animal' && r() < .3) h.hold?.(pick(r, ['box', 'letter', 'flower', 'map'])); taken.push([(x0 + x1) / 2, z, .8]); stroll(h, x0, x1, z, 1.3 + r() * .7); left--; }
       else { const s = spot(); if (!s) continue; const h = add(make(), s[0], s[1], towards(...s) * .6 + (r() - .5)); still(h, 'idle2', pick(r, ['neutral', 'happy', 'suspicious'])); left--; }
     }

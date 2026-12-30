@@ -5,6 +5,7 @@ const P = { // partículas: quantidade, cor(es), tamanho
   fire: { n: 90, c: ['#ff5a1f', '#ffb02e', '#ffe27a'], s: .22 }, sparkles: { n: 60, c: ['#fff3a8', '#ffffff', '#ffd34d'], s: .13 }, rain: { n: 260, c: ['#a9c8ff'], s: .05 },
   snow: { n: 170, c: ['#ffffff'], s: .11 }, smoke: { n: 34, c: ['#6b6b78', '#4c4c5a'], s: .7 }, dark: { n: 80, c: ['#7a1230', '#2a0a1c', '#c4183c'], s: .12 }, magic: { n: 80, c: ['#6fd8ff', '#b48cff', '#ffffff'], s: .1 }, hearts: { n: 24, c: ['#ff6b9d', '#ff9dbf'], s: .24 },
 };
+const heart = () => { const h = new THREE.Shape(); h.moveTo(0, -.75); h.bezierCurveTo(-1.3, .2, -.75, 1.05, 0, .4); h.bezierCurveTo(.75, 1.05, 1.3, .2, 0, -.75); return new THREE.ExtrudeGeometry(h, { depth: .3, bevelEnabled: true, bevelSize: .1, bevelThickness: .1, bevelSegments: 3, curveSegments: 10 }).translate(0, 0, -.15); };
 export class Effects {
   constructor(type, scene, r, o) {
     this.type = type; this.o = o; this.g = new THREE.Group(); scene.add(this.g); this.bolts = [];
@@ -12,7 +13,7 @@ export class Effects {
     if (d) {
       this.d = d; const lit = ['smoke', 'snow', 'rain'].includes(type);
       const m = new THREE.MeshBasicMaterial({ transparent: true, opacity: type === 'smoke' ? .38 : type === 'rain' ? .5 : .95, toneMapped: lit });
-      const geo = type === 'rain' ? new THREE.BoxGeometry(.6, 16, .6) : type === 'smoke' ? new THREE.IcosahedronGeometry(.6, 1) : new THREE.BoxGeometry(1, 1, 1);
+      const geo = type === 'rain' ? new THREE.BoxGeometry(.6, 16, .6) : type === 'smoke' ? new THREE.SphereGeometry(.6, 14, 10) : type === 'hearts' ? heart() : new THREE.SphereGeometry(.62, 10, 8);
       this.im = new THREE.InstancedMesh(geo, m, d.n); this.im.frustumCulled = false; this.q = [];
       const c = new THREE.Color();
       for (let i = 0; i < d.n; i++) { this.q.push([r(), r(), r(), r(), r()]); this.im.setColorAt(i, c.set(d.c[i % d.c.length])); }
@@ -34,12 +35,12 @@ export class Effects {
     this.q.forEach(([a, b, c, d, e], i) => {
       const o = this.M; let k = (t * (.35 + d * .5) + e) % 1, z = s;
       if (T === 'rain') { k = (t * (2 + d * .5) + e) % 1; o.position.set((a - .5) * 20, 14 - k * 15, (b - .5) * 20); }
-      else if (T === 'snow') { k = (t * (.09 + d * .06) + e) % 1; o.position.set((a - .5) * 18 + Math.sin(t + i) * .5, 13 - k * 14, (b - .5) * 18); }
+      else if (T === 'snow') { k = (t * (.09 + d * .06) + e) % 1; o.position.set((a - .5) * 18 + Math.sin(t + i) * .5, 13 - k * 14, 4.5 - b * 16); }
       else if (T === 'fire') { const sd = i % 2 ? 1 : -1; o.position.set(sd * (3.6 + a * 4) + Math.sin(t * 5 + i) * .2, k * (3 + c * 3), -5 + b * 5); z = s * (1.5 - k * 1.4) * (1 + c); }
       else if (T === 'smoke') { o.position.set((a - .5) * 14, k * 4 + fy, -5 + b * 5); z = s * (1 + k * 1.8); }
       else if (T === 'sparkles' || T === 'hearts') { o.position.set((a - .5) * 8, .6 + b * 6 + k * 1.2 + fy, (c - .5) * 5 + .5); z = s * Math.sin(k * Math.PI) * (.7 + d); }
       else { const an = a * 6.283 + t * (1.4 + d * 2), R = T === 'dark' ? lerp(5, .6, k) : lerp(.5, 3.2, k); o.position.set((lead?.x || 0) + Math.cos(an) * R, .3 + b * 5.5 + (T === 'magic' ? k * 1.2 : 0) + fy, Math.sin(an) * R); z = s * Math.sin(k * Math.PI) * (.8 + c); }
-      o.rotation.set(T === 'rain' ? 0 : t * 2 + i, T === 'rain' ? 0 : i, T === 'rain' ? .06 : .78); o.scale.setScalar(Math.max(z, .001)); o.updateMatrix(); this.im.setMatrixAt(i, o.matrix);
+      if (T === 'hearts') o.rotation.set(0, Math.sin(t * 2 + i) * .6, Math.sin(t * 1.3 + i) * .3); else o.rotation.set(T === 'rain' ? 0 : t * 2 + i, T === 'rain' ? 0 : i, T === 'rain' ? .06 : .78); o.scale.setScalar(Math.max(z, .001)); o.updateMatrix(); this.im.setMatrixAt(i, o.matrix);
     });
     this.im.instanceMatrix.needsUpdate = true; if (this.l) this.l.intensity = 60 + Math.sin(t * 17) * 14 + Math.sin(t * 29) * 9;
   }

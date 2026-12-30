@@ -1,4 +1,4 @@
-// Motor de animação: monta cada cena em 3D (bonecos em bloco) a partir de uma descrição em JSON.
+// Motor de animação: monta cada cena em 3D (bonecos de massinha) a partir de uma descrição em JSON.
 // Tudo é função do tempo t, então o mesmo pedido gera sempre o mesmo vídeo.
 import * as THREE from './vendor/three.module.js';
 import { buildPlace, isPlace } from './places.js';
@@ -7,7 +7,7 @@ import { Human, Dragon, Beast } from './actors.js';
 import { Effects } from './effects.js';
 import { rng, hash, ease, lerp, clamp } from './util.js';
 
-let renderer, scene, camera, W, H, shot, out, octx, small, sctx;
+let renderer, scene, camera, fill, W, H, shot, out, octx, small, sctx;
 
 // alta = placa de vídeo (mais sombra, relevo, brilho e suavização); baixa = processador
 window.setup = (w, h, high = false) => {
@@ -29,11 +29,12 @@ window.setup = (w, h, high = false) => {
 };
 window.gpuName = () => { const g = renderer.getContext(), e = g.getExtension('WEBGL_debug_renderer_info'); return String(g.getParameter(e ? e.UNMASKED_RENDERER_WEBGL : g.RENDERER)); };
 
+// luz de cinema: sombra roxa, luz principal quente e recorte colorido por trás
 const LIGHT = {
-  day:    { top: '#2f7fe0', bot: '#bfe4ff', sun: '#fff1d6', si: 3.0, amb: '#bcd4ff', ground: '#8a7a66', ai: 1.7, fog: '#bfe0f7', dir: [6, 11, 8] },
-  sunset: { top: '#4b3a8c', bot: '#ffab6b', sun: '#ffb46b', si: 3.1, amb: '#d9a6d8', ground: '#7a4a42', ai: 1.5, fog: '#f0a37a', dir: [-8, 6, 7] },
-  night:  { top: '#0b1238', bot: '#3c4f9c', sun: '#cfdcff', si: 2.7, amb: '#8ea2ea', ground: '#4a4a72', ai: 2.5, fog: '#1c2654', dir: [5, 10, 7] },
-  storm:  { top: '#23283d', bot: '#6b7698', sun: '#dbe4fb', si: 2.5, amb: '#a3afd2', ground: '#565a70', ai: 2.3, fog: '#3a4159', dir: [-5, 10, 7] },
+  day:    { top: '#3f6fe0', bot: '#ffd9b0', sun: '#ffe0b0', si: 3.3, amb: '#a99cf0', ground: '#8a5a78', ai: 1.55, fog: '#e6bfc0', dir: [7, 9, 8], rim: '#ffb0d8', ri: 2.4 },
+  sunset: { top: '#3a2470', bot: '#ff8a4a', sun: '#ffb377', si: 3.2, amb: '#a878d8', ground: '#6a3560', ai: 1.6, fog: '#c8607a', dir: [-8, 6, 8], rim: '#ff6fa0', ri: 3 },
+  night:  { top: '#120a34', bot: '#5a2f8e', sun: '#ffbe85', si: 2.7, amb: '#7a68dc', ground: '#3a2460', ai: 1.9, fog: '#2c1a58', dir: [6, 8, 9], rim: '#4fa8ff', ri: 3.4 },
+  storm:  { top: '#1c1a38', bot: '#5a5c8c', sun: '#dcd6f8', si: 2.4, amb: '#8c88cc', ground: '#443c60', ai: 1.9, fog: '#34325a', dir: [-5, 9, 8], rim: '#7fd0ff', ri: 3 },
 };
 
 function skyDome(l) {
@@ -67,15 +68,18 @@ window.loadShot = (spec) => {
   const env = buildPlace(place, time, rng(hash(place + spec.placeSeed)));
   scene.add(env.group);
   scene.fog = new THREE.Fog(env.indoor ? env.fog : l.fog, env.indoor ? 30 : 34, env.indoor ? 90 : 150);
-  scene.add(new THREE.HemisphereLight(env.indoor ? (time === 'day' ? '#fff0dc' : '#d8c6e6') : l.amb, env.indoor ? '#7a6052' : l.ground, env.indoor ? 1.9 : l.ai));
-  const sun = new THREE.DirectionalLight(env.indoor ? (time === 'day' ? '#ffe9c8' : '#ffc98f') : l.sun, env.indoor ? 2.6 : l.si);
+  scene.add(new THREE.HemisphereLight(env.indoor ? (time === 'day' ? '#bfa6e8' : '#8a70d8') : l.amb, env.indoor ? '#6a3c50' : l.ground, env.indoor ? 1.6 : l.ai));
+  const sun = new THREE.DirectionalLight(env.indoor ? (time === 'day' ? '#ffd6a0' : '#ffb878') : l.sun, env.indoor ? 3 : l.si);
   sun.position.set(...l.dir).multiplyScalar(2);
   sun.castShadow = true; sun.shadow.mapSize.set(HIGH ? 3072 : 1024, HIGH ? 3072 : 1024); sun.shadow.bias = -.0006; sun.shadow.normalBias = .04;
   Object.assign(sun.shadow.camera, { left: -15, right: 15, top: 17, bottom: -11, near: 1, far: 64 });
   scene.add(sun, sun.target);
   // luz de recorte por trás: separa o boneco do fundo
-  const rim = new THREE.DirectionalLight(time === 'night' || time === 'storm' ? '#9db8ff' : '#ffffff', 1.9);
+  const rim = new THREE.DirectionalLight(l.rim, l.ri);
   rim.position.set(-6, 9, -10); scene.add(rim);
+
+  // preenchimento suave que acompanha a câmera: rosto nunca fica no breu
+  fill = new THREE.DirectionalLight('#ffd9c4', time === 'day' ? .55 : .8); scene.add(fill, fill.target);
 
   if (HIGH) { // luz do céu refletida nos materiais
     const pm = new THREE.PMREMGenerator(renderer), s2 = new THREE.Scene(); s2.add(skyDome(env.indoor ? { top: '#6a5a66', bot: '#c9a988' } : l));
@@ -91,12 +95,12 @@ window.loadShot = (spec) => {
   people.forEach((a, i) => {
     const A = a.kind === 'animal' ? new Beast(a) : new Human(a);
     let x = n === 1 ? 0 : (i - (n - 1) / 2) * gap * (n === 2 ? 2 : 1);
-    if (n === 2) x = i ? 1.6 : -1.6;
+    if (n === 2) x = i ? 1.68 : -1.68;
     if (dragons.length && !flying && n === 1) x = -1.7;
-    if (n === 2 && spec.action === 'fight') x *= 1.4;
+    if (n === 2 && spec.action === 'fight') x *= 1.28;
     A.home = new THREE.Vector3(x, 0, n >= 3 && i === 1 ? .9 : 0);
     A.face = n === 1 ? (dragons.length ? .45 : 0) : clamp(-x * .24, -.6, .6);
-    if (n === 2 && (spec.action === 'fight' || spec.action === 'argue')) A.face = i ? -1.05 : 1.05;
+    if (n === 2 && (spec.action === 'fight' || spec.action === 'argue')) A.face = i ? -.62 : .62;
     A.index = i; actors.push(A); scene.add(A.root);
   });
   dragons.forEach((a, i) => {
@@ -191,18 +195,18 @@ function frameCamera(t) {
     const mid = new THREE.Vector3(); humans.forEach(a => mid.add(a.root.position)); mid.divideScalar(humans.length);
     const n = humans.length;
     if (kind === 'closeup') {
-      look.copy(h).add(new THREE.Vector3(0, -.45, 0));
+      look.copy(h).add(new THREE.Vector3(0, -.3, 0));
       const a = lead.root.rotation.y * .72 + side * .2;
-      const d = lerp(8.6, 7.5, ease(u));
+      const d = lerp(7.9, 6.8, ease(u));
       pos.set(look.x + Math.sin(a) * d, look.y + .35, look.z + Math.cos(a) * d);
     } else {
       const spread = n === 1 ? 1 : n === 2 ? 1.2 : 1.7;
-      look.set(mid.x, 2.95 + mid.y, mid.z);
+      look.set(mid.x, (kind === 'wide' ? 3.4 : 2.85) + mid.y, mid.z);
       if (dragons.length) { look.x = lerp(mid.x, dragons.length > 1 ? 0 : dragons[0].home.x, .42); look.y = 4.2; }
-      const base = (spec.action === 'fall' ? 1.25 : 1) * (dragons.length ? 20.5 : kind === 'wide' ? 22 : 13.4 * spread);
+      const base = (spec.action === 'fall' ? 1.25 : 1) * (dragons.length ? 20.5 : kind === 'wide' ? 16.2 : 11.6 * spread);
       const a = side * (kind === 'orbit' ? lerp(.75, -.15, ease(u)) : lerp(.24, .1, u));
       const d = kind === 'push' ? lerp(base * 1.3, base * .85, ease(u)) : lerp(base, base * .93, u);
-      const y = kind === 'low' ? .8 : kind === 'wide' ? 6.6 : 4;
+      const y = kind === 'low' ? .8 : kind === 'wide' ? 5.6 : 3.7;
       pos.set(look.x + Math.sin(a) * d, y + mid.y, look.z + Math.cos(a) * d);
       if (kind === 'low') look.y += .9;
     }
@@ -215,7 +219,7 @@ function frameCamera(t) {
   clearView(pos, look, lead);
   camera.position.copy(pos); camera.fov = fov; camera.updateProjectionMatrix();
   // legenda ocupa a faixa abaixo do centro: sobe um pouco o assunto no quadro
-  camera.lookAt(look);
+  camera.lookAt(look); fill.position.copy(pos).setY(pos.y + 2); fill.target.position.copy(look); fill.target.updateMatrixWorld(); fill.updateMatrixWorld();
   camera.setViewOffset(W, H, 0, Math.round(H * (kind === 'closeup' ? .01 : -.045)), W, H);
 }
 

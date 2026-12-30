@@ -204,7 +204,7 @@ DEFAULTS = {"kind": "human", "gender": "female", "age": "adult", "role": "civili
 def make_cast(ask_, story: str, looks: dict[str, str]) -> list[dict]:
     """Elenco: o modelo lista quem aparece; as descrições do usuário mandam no visual."""
     system = (
-        "You are the casting director of a blocky 3D animated short. List every character that appears in the text: "
+        "You are the casting director of a clay-toy 3D animated short. List every character that appears in the text: "
         "people, dragons, creatures. Copy each name EXACTLY as written; for unnamed groups use a short label from the text. "
         "In 'who', state in under 15 words, in the language of the text, who the person is and how they relate to the others "
         "(whose mother, friend, enemy), only if the text says so. "

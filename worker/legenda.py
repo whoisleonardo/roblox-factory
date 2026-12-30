@@ -12,12 +12,12 @@ WrapStyle: 2
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: TikTok,Montserrat ExtraBold,92,&H00FFFFFF,&H00FFFFFF,&H00140F12,&H90000000,0,0,0,0,100,100,0,0,1,9,4,5,40,40,40,1
+Style: TikTok,Nunito Black,100,&H00FFFFFF,&H00FFFFFF,&H00201018,&H70100818,0,0,0,0,100,100,0,0,1,7,5,5,40,40,40,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
-MAX_CHARS = 14
+MAX_CHARS = 16
 
 
 def norm(w: str) -> str:
@@ -69,11 +69,11 @@ def write_ass(words, path: Path, tag: str = ""):
     if tag:                              # "PARTE 1 DE 3", no alto, nos primeiros segundos
         out.append(f"Dialogue: 1,{fmt(0)},{fmt(3.5)},TikTok,,0,0,0,,{{\\pos(540,330)\\fs76\\c&H29D5FF&\\fad(150,350)}}{tag}\n")
     for g in groups:
-        texts = [re.sub(r"[{}\\]", "", w[3]).strip('"“”‘’.,;:').upper() for w in g]
+        texts = [re.sub(r"[{}\\]", "", w[3]).strip('"“”‘’.,;:') for w in g]
         width = len(" ".join(texts))
-        fs = rf"\fs{int(92 * MAX_CHARS / width)}" if width > MAX_CHARS else ""
+        fs = rf"\fs{int(100 * MAX_CHARS / width)}" if width > MAX_CHARS else ""
         for k, w in enumerate(g):
             pop = r"\fscx82\fscy82\t(0,90,\fscx106\fscy106)\t(90,150,\fscx100\fscy100)" if k == 0 else ""
             body = " ".join(rf"{{\c&H29D5FF&}}{t}{{\c&HFFFFFF&}}" if j == k else t for j, t in enumerate(texts))
-            out.append(f"Dialogue: 0,{fmt(w[1])},{fmt(w[2])},TikTok,,0,0,0,,{{\\pos(540,1400){fs}{pop}}}{body}\n")
+            out.append(f"Dialogue: 0,{fmt(w[1])},{fmt(w[2])},TikTok,,0,0,0,,{{\\pos(540,1430){fs}{pop}}}{body}\n")
     path.write_text("".join(out), encoding="utf-8")
